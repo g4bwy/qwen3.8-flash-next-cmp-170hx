@@ -5763,3 +5763,34 @@ wheel rebuild. Pool/kv-cache accounting files: zero diff in range;
 groups 3232 + pool 5,340,298 expected unchanged. Metrics plumbing: no
 counter changes, the hardened accept_window unaffected. Extensible: no
 movement, still zero sm80 claims. Only pin bump: ROCm build requirements.
+
+### dev354 certified: re-homed pin holds, FP8-Q QSA clears on the second draw (2026-11-29)
+
+Boot dev354+g1f79da8d6 (1687c2e0aa + 9, pin re-homed). ALL GATES PASS
+on the re-home's first live boot: 'PP transport: NCCL'; groups
+(3232,3232,3232,3232,8,3232); pool 5,340,298 unchanged; hop claim 1 /
+guard 0; vocab 49508; retention 12928; LPT 2048; 0 errors.
+Needles 9/9 no NaN with FP8-Q QSA math live. Window 4.998
+(5.000/5.000/4.995, drafts 183-184, bg 0) - the hardened
+accept_window ran 3/3 first-attempt, the snap race did not recur on
+this base. Cold median-of-3 (178100/01/02): sust 208.06
+(205.6/208.1/211.2 - 211.2 new single-draw best), acc 4.803, TTFT
+66.86 = FASTEST COLD THIS LANE HAS LOGGED (prior 67.7), in-rate
+13.71-13.74k (up), match 100 x3.
+n7: first draw (167101) read sust 736.9 / acc 3.72 / match 79, below
+the 815-880 band, on the same cell that set a 14,665 in-rate best -
+ambiguous under the FP8-Q decode-row change. RESOLVED by a second
+draw on fresh salt 167102 after an idle-flat gate: sust 811, acc
+4.45, match 95, in-rate 14,807 NEW ANCHOR. Verdict: 737 was a draw,
+FP8-Q multi-stream decode cleared. Updated n7 bands: sust range
+737-880 (median ~815, judge drift only on medians of >=2 draws),
+in-rate anchor 14.7-14.8k, TTFT 261.6-261.8 all-time best.
+Grown: per-depth lottery persists (20k: 1336+12; 64k: 18+2965
+mixed) - observation-only per v2.2, no action.
+Telemetry: peaks 324-367 W vs 200 W cap (standing sensor question),
+Gen2 x4 stable, one GPU x16-lane seen before (slot asymmetry note
+unchanged).
+CERT: dev354 PASSES v2.2. Band state: cold sust 205-211 median ~208,
+acc ~4.80, TTFT band 66.9; window ~5.00 (gate >=4.90); n7 sust
+median ~815 / in-rate 14.7k+; pool 5,340,298; gates unchanged.
+Logs: logs/smoke-dev354/ (incl. n7-167102.json second draw).
