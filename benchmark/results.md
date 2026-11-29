@@ -5706,3 +5706,60 @@ counters themselves md5-identical upstream). This boot's window value
 CERT: dev294 PASSES under v2.2 with anchors re-baselined: cold median
 207.5/4.87, TTFT band now 67.7, n7 anchors 14.69k in-rate / 815-880
 sust range, pool 5,340,298, window TBC from fix verification.
+
+### Series rebased onto 1687c2e0aa; pin re-homed under a refactor that would have half-broken it (2026-11-29)
+
+Base 1687c2e0aa (#65182 aligned-metadata CUDA-graph input fusion - the
+'fuse' commit IS the base, an earlier note's '1180e921a' id was a
+transcription error, no such commit), +60 commits, wheel
+0.34.1rc1.dev345 cu132, banner after reinstall dev354. Branch
+qwen38-pp-1687c2e0aa tip fb2ee4ea84, tree bb20b6dadc4d936bb73117fe8bfc4ee8790b2e42,
+wt-rebase-1129 / wt-pristine-1129.
+ONE conflict, patch 9 only, and it was the important one: 0f15cf0115
+(#70289) unified the mamba checkpoint-alignment interface, renamed
+get_prefill_checkpoint_alignment -> get_cache_checkpoint_alignment and
+added a SECOND reader, get_kv_cache_checkpoint_alignment(), feeding
+gdn_attn/mamba_attn/linear_attn + MambaBase.get_kv_cache_config.
+A literal re-apply of the pin (veto only in the old reader) would have
+declined the BLOCK growth while those readers still requested internal
+checkpoints the declined block cannot hold = half-working pin. Veto
+moved into the shared _get_mamba_checkpoint_alignment_info()
+(abstract.py:120-144); measured both readers: PIN=0 -> 64 from both,
+PIN=1 -> None from both; 12/12 pin tests pass (not skip); a test stub
+renamed so the mechanism passes by design not accident.
+Patches 1-8 clean; chain delta 8/9 patch-id '='; patch 9 differs by
+exactly the re-home + stub rename (58 lines). Note for future cycles:
+chain-delta 'reference' counts are basis-dependent (full-range change-
+lines vs per-file restricted) - always state the basis.
+Absorption pickaxe: 0 hits, 10 probes, controls positive. Nothing
+retired; draft-vocab program still unmerged upstream.
+
+CPU GATE DRIFT (new normal): under CUDA_VISIBLE_DEVICES="" BOTH trees
+now fail ~113 GPU-hard-require tests (device='cuda' in test_hc_ops/
+test_qsa_reference + ParallelConfig tp2pp2dp2 validation in
+test_config, +2 new parametrized ids from 12aa0b19f8's test rewrite on
+the new base). Prior cycles' '0 fail' was achieved under an older
+parametrization; the gate is now TREE PARITY: equal fail-name sets
+modulo new/renamed upstream ids (verified) + delta==60 collected (844
+vs 784, confirmed twice) + zero lost names. Recorded so future runners
+do not chase phantom regressions.
+
+SERVE-LINE FLAG PARSE: empirical, 42-element argv captured via PATH
+stub, fed through the real ServeCommand parser: UNRECOGNIZED none;
+block 1616 / lpt 2048 / retain 12928 / pmu 16 / humming / fp8 kv all
+land. No flags deleted this range.
+
+BOOT WATCH dev354, one headline: 12aa0b19f8 (#70xxx-range) 'Use FP8 Q
+for QSA attention with FP8 KV cache' - rewrites attention MATH (qsa_fp8
++121 lines, qsa.py, ops/qsa.py, qsa_prepare) on EXACTLY our config
+(kv-cache-dtype fp8). Expect window/match/acceptance movement that is
+CORRECT-BY-DESIGN not drift; re-measure cold median-of-3 + window +
+n7, do not compare to dev294 numbers blind. 1687c2e0aa itself:
+launch packing only, no alignment/arithmetic touched (numerics risk
+low). Stale-.so caveat REPEATS: csrc changes in range (fused GDN MTP
+verify windows 70b67cf805, HC kernels) are absent from the symlinked
+Aug binaries used for CPU checks - they arrive only with the dev345
+wheel rebuild. Pool/kv-cache accounting files: zero diff in range;
+groups 3232 + pool 5,340,298 expected unchanged. Metrics plumbing: no
+counter changes, the hardened accept_window unaffected. Extensible: no
+movement, still zero sm80 claims. Only pin bump: ROCm build requirements.

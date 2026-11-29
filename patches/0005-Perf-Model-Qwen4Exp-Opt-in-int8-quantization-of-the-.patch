@@ -1,4 +1,4 @@
-From 66991899394d6b6bbe537f6b3f82d249ca7e054f Mon Sep 17 00:00:00 2001
+From b8458284e832336a2300f92fda5ea4026da5def8 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 16 Oct 2026 11:21:02 +0200
 Subject: [PATCH 5/9] [Perf][Model][Qwen4Exp] Opt-in int8 quantization of the

@@ -1,4 +1,4 @@
-From 6986b598fc8832397d13cc5c3017dfdf56039f5b Mon Sep 17 00:00:00 2001
+From 7c2ca8335ab545cb029733c85f710aa669ef9ccc Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 9 Oct 2026 20:51:39 +0200
 Subject: [PATCH 4/9] [Model Loader] Qwen4Exp: Honor fp8 PLE tables under

@@ -1,4 +1,4 @@
-From f8e4361a22bf3b885648efc777790330bee07a7b Mon Sep 17 00:00:00 2001
+From c2714d864ccc32e34fdc20e3a8f2fff6e4d84018 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 23 Oct 2026 10:09:31 +0200
 Subject: [PATCH 7/9] [Perf][Qwen4Exp] Score dense BF16 linears as W8A8 int8 on

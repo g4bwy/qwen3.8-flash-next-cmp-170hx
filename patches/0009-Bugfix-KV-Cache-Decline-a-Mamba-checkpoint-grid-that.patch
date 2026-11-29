@@ -1,4 +1,4 @@
-From 0c4d936b167f2fb0786d9f424d1c5e2fe32d106a Mon Sep 17 00:00:00 2001
+From fb2ee4ea84fb776c1bb0a4e85d7f313ccf0b07ce Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 19 Nov 2026 23:44:56 +0100
 Subject: [PATCH 9/9] [Bugfix][KV Cache] Decline a Mamba checkpoint grid that
@@ -61,14 +61,14 @@ veto table, and the group and retention arithmetic.
 ---
  .../qwen4_exp/test_kv_block_size_pin.py       | 366 ++++++++++++++++++
  vllm/envs.py                                  |   9 +
- vllm/model_executor/layers/mamba/abstract.py  |  10 +-
+ vllm/model_executor/layers/mamba/abstract.py  |  11 +-
  vllm/platforms/interface.py                   |  43 ++
- 4 files changed, 425 insertions(+), 3 deletions(-)
+ 4 files changed, 427 insertions(+), 2 deletions(-)
  create mode 100644 tests/models/qwen4_exp/test_kv_block_size_pin.py
 
 diff --git a/tests/models/qwen4_exp/test_kv_block_size_pin.py b/tests/models/qwen4_exp/test_kv_block_size_pin.py
 new file mode 100644
-index 0000000000..ad43364350
+index 0000000000..d5846243d9
 --- /dev/null
 +++ b/tests/models/qwen4_exp/test_kv_block_size_pin.py
 @@ -0,0 +1,366 @@
@@ -185,7 +185,7 @@ index 0000000000..ad43364350
 +    def get_state_dtype(self):
 +        return (torch.float32,)
 +
-+    def get_prefill_checkpoint_alignment(self) -> int | None:
++    def get_cache_checkpoint_alignment(self) -> int | None:
 +        return self.checkpoint_grid
 +
 +
@@ -466,40 +466,46 @@ index f69460a0c8..208d9b5a13 100644
      # weights, dynamic per-token activations) through CUTLASS instead of the
      # bf16 GEMV. Measured 1.39-1.67x on CMP 170HX at every decode batch;
 diff --git a/vllm/model_executor/layers/mamba/abstract.py b/vllm/model_executor/layers/mamba/abstract.py
-index 2fcdf56ee9..e914c341b4 100644
+index b41eade578..ca251910ab 100644
 --- a/vllm/model_executor/layers/mamba/abstract.py
 +++ b/vllm/model_executor/layers/mamba/abstract.py
-@@ -141,8 +141,12 @@ def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | Non
-     """LCM of the Mamba layers' prefill checkpoint alignments.
- 
-     None unless every Mamba layer declares one: the scheduler takes internal
--    checkpoints only when every Mamba group can export them.
-+    checkpoints only when every Mamba group can export them. The platform gets
-+    the last word, because the same grid grows the KV block size when it does
-+    not divide it (see Platform.get_mamba_checkpoint_grid).
-     """
+@@ -120,6 +120,8 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
+ def _get_mamba_checkpoint_alignment_info(
+     vllm_config: VllmConfig,
+ ) -> tuple[int | None, bool]:
 +    from vllm.platforms import current_platform
 +
-     alignment = 1
-     for layer in get_layers_from_vllm_config(
-         vllm_config,
-@@ -150,9 +154,9 @@ def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | Non
-     ).values():
-         layer_alignment = layer.get_prefill_checkpoint_alignment()
-         if layer_alignment is None:
--            return None
-+            return current_platform.get_mamba_checkpoint_grid(vllm_config, None)
+     if not vllm_config.cache_config.enable_prefix_caching:
+         return None, False
+     layers = get_layers_from_vllm_config(
+@@ -136,7 +138,10 @@ def _get_mamba_checkpoint_alignment_info(
+             return None, False
          alignment = lcm(alignment, layer_alignment)
--    return alignment
-+    return current_platform.get_mamba_checkpoint_grid(vllm_config, alignment)
+         requires_grid |= layer.requires_grid_checkpoint_alignment
+-    return alignment, requires_grid
++    grid = current_platform.get_mamba_checkpoint_grid(vllm_config, alignment)
++    if grid is None:
++        return None, False
++    return grid, requires_grid
  
  
- def get_mamba_prefill_checkpoint_grid(vllm_config: VllmConfig) -> int:
+ def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | None:
+@@ -145,7 +150,9 @@ def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | Non
+     Returns `None` when prefix caching is disabled, when no Mamba layers are
+     registered, or when any Mamba layer cannot export internal prefill
+     checkpoints: the scheduler takes internal checkpoints only when every
+-    Mamba group can export them.
++    Mamba group can export them. The platform gets the last word, because the
++    same grid grows the KV block size when it does not divide it (see
++    Platform.get_mamba_checkpoint_grid).
+     """
+     alignment, _ = _get_mamba_checkpoint_alignment_info(vllm_config)
+     return alignment
 diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
-index 86566606c8..a86f573231 100644
+index d0790b78a7..fcb72260cb 100644
 --- a/vllm/platforms/interface.py
 +++ b/vllm/platforms/interface.py
-@@ -965,6 +965,49 @@ class Platform:
+@@ -973,6 +973,49 @@ class Platform:
          if cache_config.mamba_page_size_padded is not None:
              cache_config.mamba_page_size_padded = shared_page
  

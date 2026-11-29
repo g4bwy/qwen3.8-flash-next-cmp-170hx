@@ -19,7 +19,7 @@
 # rows: fp8 lands at 62.7 s against bf16's 64.0, the fastest prefill measured
 # on this box (results.md, 2026-10-26). The scripts keep the shipped default
 # until the cert battery clears: concurrency cells and preemption replay at
-# fatter chunks are unmeasured. Unrelated to all of this, patch 8's int8
+# fatter chunks are unmeasured. Unrelated to all of this, patch 5's int8
 # activation hop moves about 12 s at either KV dtype, the two levers are
 # orthogonal, the hop's gain is already banked here.
 # A Mamba align-mode preemption still replays its whole prompt (~2 min), watch the
@@ -67,17 +67,17 @@ export NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE:-1} NCCL_IB_DISABLE=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # The 173 GiB checkpoint is read once into VRAM; drop its page cache as each
 # shard is consumed so the load does not evict cache worth keeping. Requires
-# patches/0006-Model-Loader-Drop-consumed-shard-pages-from-the-page.patch.
+# patches/0003-Model-Loader-Drop-consumed-shard-pages-from-the-page.patch.
 export VLLM_SAFETENSORS_DROP_CACHE=1
 
 # Ship the pipeline handoff as per-token per-stream int8 instead of the bf16
 # 4-stream hyper-connection state: halves hop bytes on a link that is the
-# prefill wall (cold 1M TTFT 91.8 -> 79.9 s). Series patch 8 reads this env;
+# prefill wall (cold 1M TTFT 91.8 -> 79.9 s). Series patch 5 reads this env;
 # one export here covers all four stages because this script execs a single
 # process tree. Without the env the engine is byte-identical to pre-patch.
 export VLLM_QWEN4EXP_PP_INT8_HOP=${VLLM_QWEN4EXP_PP_INT8_HOP:-1}
 
-# Series patches 9-11: int8 for the draft head, the dense linears, and patch 11's
+# Series patches 6-8: int8 for the draft head, the dense linears, and patch 8's
 # floor that lets the dense arm serve the captured decode buckets. +3-5% single-
 # stream decode and -5% cold TTFT, quality at the within-boot floor (results.md,
 # 2026-10-24). ROLLED BACK TO OFF 2026-10-26: elevated tool-call errors on live
@@ -153,7 +153,7 @@ if [ "${EXT_KV:-0}" != "1" ]; then
     EXKV_ARGS=(--no-enable-extensible-kv-cache)
 fi
 
-# int8 PP hop (patch 6): quantizes the pipeline-stage activation handoff.
+# int8 PP hop (patch 5): quantizes the pipeline-stage activation handoff.
 # Same-tree A/B 2026-11-08 (results.md a28017f): at 7 streams it removes
 # the transfer stall (prefill 1.87x, TTFT 2.7x, whole-cell wall -46%) at
 # a ~15% per-stream steady-decode cost; conc-1 is neutral (the hop hides
