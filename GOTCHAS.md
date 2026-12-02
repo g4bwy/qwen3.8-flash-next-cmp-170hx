@@ -61,3 +61,13 @@ Measurements behind the claims: [benchmark/results.md](benchmark/results.md).
   Scale slots in packed cells get 16 bytes even when the payload is 4. The
   general rule: time a strided-view kernel with the production strides, never
   with a freshly allocated contiguous stand-in.
+
+- A launcher that depends on APPENDED CLI flags breaks silently when a new wrapper
+  re-exec's it bare. The host unit passed `--max-num-batched-tokens 9728` after
+  `serve-4x-1m.sh` (the script never sets it); the container-era `bin/run-server.sh`
+  exec'd the script with no args, reverted to 2048 chunks, misaligned them against the
+  3232-token attention block, and cost 23-30% prefill with every correctness gate still
+  green and the boot log otherwise identical to the reference. Defense when anything
+  about the runtime environment changes: deep-diff the two engines' `non-default args`
+  dicts pair by pair (67 pairs; the dropped flag was the only delta), and keep
+  `max_num_batched_tokens=9728` in the boot-args checklist next to the gate flags.

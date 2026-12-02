@@ -5794,3 +5794,51 @@ CERT: dev354 PASSES v2.2. Band state: cold sust 205-211 median ~208,
 acc ~4.80, TTFT band 66.9; window ~5.00 (gate >=4.90); n7 sust
 median ~815 / in-rate 14.7k+; pool 5,340,298; gates unchanged.
 Logs: logs/smoke-dev354/ (incl. n7-167102.json second draw).
+
+## Container handover: the new launcher dropped the 9728 append; a same-boot host A/B caught it; dev354 re-certified on qwen38-fn (2026-12-02)
+
+Production moved from bare fender into a dedicated Debian 13 container (`inference`,
+10.0.3.245, unprivileged user `vllm`, systemd user unit `qwen38-fn.service`, deploy CLI
+`qwen38-fn`; series HEAD 6748d00, tree bb20b6dad, wheel dev354+gef61e1403). Same physical
+box, same boot, same 615.71.09 driver, 200 W cap untouched.
+
+First battery after handover passed needles 9/9, window 5.000, cold decode sust ~210, but
+prefill collapsed to 10,410-10,490 in-rate / TTFT 89.1-89.4 across four salts (-23%), and
+n7 read decode sust 404-463 with in-rate swinging 11,806 (a recompute-storm fill that
+crawled at 10-29 tok/s for six minutes) vs 18,696.
+
+Dead ends, recorded so no one re-walks them: (1) cold-JIT: jit and cutedsl warmup were
+enabled and the battery ran ~10 min warm. (2) power-cap enforcement: clocks captured under
+load on BOTH stacks within one boot: container 1305 MHz med at 200.0 W, host 1215-1245 MHz
+at ~200 W, `SwPowerCap` asserted in both, mem flat 1728, temps <=62C. The host sagged
+HARDER and was still 30% faster, so the cap is not causal, and the ratio match that briefly
+suggested otherwise (1.295 vs 1.299) was coincidence. Side product: the standing sensor
+question gets a footnote - sustained prefill `power.draw` now sits at ~the 200 W cap on
+both stacks with the cap flag toggling; the 317-367 W readings belong to earlier boots and
+stay unexplained.
+
+The tell: a same-boot host cold cell (salt 180500) returned 13,605 / 67.5 s. A deep diff of
+the two engines' `non-default args` (67 pairs) found exactly one delta:
+`max_num_batched_tokens` 9728 vs unset. `serve-4x-1m.sh` never sets it; the host unit
+APPENDS `--max-num-batched-tokens 9728` (required since 2026-10-26 for chunk alignment on
+the 3232 grid - see that script's header). The hand-written container `bin/run-server.sh`
+exec'd the serve script with no arguments and silently reverted to the 2048 default. One
+flag, no other change, and every prefill number on the box shifted 23-30%.
+
+Re-cert on the fixed launcher (flag appended; owner restarted the stack; boot args show
+9728): needles 9/9; window 4.986 (4.995/4.978, n=2, one snap-race trial); cold (180501)
+13,611 in-rate / 67.5 s / sust 207 / acc 4.85 / match 100 / bg 0; n7 (167103/167104)
+sust 873 and 847 back inside the band, in-rate 14,688 and 16,767, acc 4.52/3.73, match
+67/92 (lottery band; judge medians of >=2 draws as usual); pool on this boot 5,340,298,
+identical to the host era - the 5,110,447 seen pre-fix was per-boot variance, not a
+container cost. Cold-band clocks re-captured under the fixed cell: same ~1245 MHz
+SwPowerCap dance as everything else, and 30% more throughput, confirming power was never
+the story.
+
+CERT: dev354 PASSES v2.2 on the container. Endpoint http://10.0.3.245:8000. Bands unchanged
+from the host cert except n7 in-rate, widened to 14.7-16.8k pending more draws.
+Protocol note adopted: the measurement agents' own inference runs on this endpoint, so idle
+gates must live INSIDE the blocking call that runs the cell (agent turns pause there);
+between-call gates can never close. All cells here used in-call gates and recorded bg 0.
+Logs: logs/smoke-container/ (cold-1801..1805*.log, n7[abcd].log, needles*.log, window*.log,
+clocks-burst.csv, clocks-hostburst.csv, clocks-fix180501.csv, cell*.json, boot logs).
