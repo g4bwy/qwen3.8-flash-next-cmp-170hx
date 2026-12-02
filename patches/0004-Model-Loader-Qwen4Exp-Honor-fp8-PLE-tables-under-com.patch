@@ -1,4 +1,4 @@
-From 7c2ca8335ab545cb029733c85f710aa669ef9ccc Mon Sep 17 00:00:00 2001
+From 97d2bb9abbb098911ac6a15d0093a9763b44930f Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 9 Oct 2026 20:51:39 +0200
 Subject: [PATCH 4/9] [Model Loader] Qwen4Exp: Honor fp8 PLE tables under
@@ -19,7 +19,7 @@ test_ple_embedding_falls_back_for_unsupported_quantization_configs.
  1 file changed, 11 insertions(+), 5 deletions(-)
 
 diff --git a/vllm/models/qwen4_exp/common/ngram_embedding.py b/vllm/models/qwen4_exp/common/ngram_embedding.py
-index d5182d8d8c..8fd1faa613 100644
+index 4ae45d6a9e..7d2e38b3e4 100644
 --- a/vllm/models/qwen4_exp/common/ngram_embedding.py
 +++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
 @@ -232,11 +232,17 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):

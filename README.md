@@ -30,7 +30,7 @@ prefill measured on this box; that setting awaits its cert battery.
   TTFT and 7.7 % of prefill rate, and buys 4.3 % more KV pool that the
   five-resident cell showed does not convert. The old +6 % and +20 % pair mixed
   depth with quantization, at the same depth the 2026-10-12 edge was +2 to +6 %.
-- Base commit: `1687c2e0aa82f1aa384c2ca47212918486380906` (vllm-project/vllm main, 2026-11-29; newest main with a published cu132 wheel, `0.34.1rc1.dev345+g1687c2e0a`).
+- Base commit: `631cab71e6b0dea9db5ca3eff66b78c8c87881b3` (vllm-project/vllm main, 2026-12-02; newest main with a published cu132 wheel, `0.35.0rc1.dev86+g631cab71e`).
 - 9 patches, all ours. The ninth is the mamba checkpoint-grid block pin
   (`VLLM_MAMBA_CHECKPOINT_BLOCK_PIN=1`, default via serve): it declines
   #65186's 64-token GDN grid so the scheduler LCM stays 3232 and grown
@@ -40,7 +40,7 @@ prefill measured on this box; that setting awaits its cert battery.
   backend); the mmap row-read speedup can be re-homed onto it if the file
   path is ever revived. After
   applying them, `git rev-parse HEAD^{tree}` must print
-  `bb20b6dadc4d936bb73117fe8bfc4ee8790b2e42`. If it does not, you applied
+  `c76a5004b934ce65f77c42d2b7506f3047f755ca`. If it does not, you applied
   something else or onto something else.
 - The base pins `humming-kernels[cu13]` to 0.1.19 (0.1.12 fails the
   `vllm/utils/humming.py` imports). The editable precompiled install
@@ -56,13 +56,13 @@ prefill measured on this box; that setting awaits its cert battery.
 ```bash
 git clone https://github.com/vllm-project/vllm
 cd vllm
-git checkout 1687c2e0aa82f1aa384c2ca47212918486380906
+git checkout 631cab71e6b0dea9db5ca3eff66b78c8c87881b3
 git am --keep-non-patch /path/to/patchset-qwen38-pp/patches/00*.patch
-git rev-parse 'HEAD^{tree}'   # bb20b6dadc4d936bb73117fe8bfc4ee8790b2e42
+git rev-parse 'HEAD^{tree}'   # c76a5004b934ce65f77c42d2b7506f3047f755ca
 ```
 
 To redo after editing a patch: `git am --abort` (or `git reset --hard
-1687c2e0aa82f1aa384c2ca47212918486380906`), then re-run the `git am`.
+631cab71e6b0dea9db5ca3eff66b78c8c87881b3`), then re-run the `git am`.
 
 ## Build
 
@@ -72,7 +72,7 @@ Python 3.12, `uv` on PATH ([install](https://docs.astral.sh/uv/)).
 uv venv --python 3.12
 source .venv/bin/activate
 VLLM_USE_PRECOMPILED=1 \
-VLLM_PRECOMPILED_WHEEL_COMMIT=1687c2e0aa82f1aa384c2ca47212918486380906 \
+VLLM_PRECOMPILED_WHEEL_COMMIT=631cab71e6b0dea9db5ca3eff66b78c8c87881b3 \
 VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
   uv pip install -e . --torch-backend=auto
 ```
@@ -85,7 +85,7 @@ that commit must satisfy two rules:
    `https://wheels.vllm.ai/<sha>/cu132/vllm/metadata.json` and stops on 404.
    Wheel CI lags main by hours, so walk down from the tip and take the newest
    commit that answers 200. The wheel for this base:
-   `0.34.1rc1.dev345+g1687c2e0a`, cp38-abi3, x86_64 and aarch64. Match the
+   `0.35.0rc1.dev86+g631cab71e`, cp38-abi3, x86_64 and aarch64. Match the
    `+g<sha>` tail to your base. Ignore the leading number, which only tracks
    upstream packaging. Commits before 2026-11-10 have only cu130 and later
    ones only cu132, there is no root-variant fallback, and the variant

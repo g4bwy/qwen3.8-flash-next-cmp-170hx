@@ -5842,3 +5842,126 @@ gates must live INSIDE the blocking call that runs the cell (agent turns pause t
 between-call gates can never close. All cells here used in-call gates and recorded bg 0.
 Logs: logs/smoke-container/ (cold-1801..1805*.log, n7[abcd].log, needles*.log, window*.log,
 clocks-burst.csv, clocks-hostburst.csv, clocks-fix180501.csv, cell*.json, boot logs).
+
+
+### Series rebased onto 631cab71e6; zero conflicts, chain byte-identical, CPU gate back to zero-fail (2026-12-02)
+
+Base 631cab71e6b0dea9db5ca3eff66b78c8c87881b3 ('[Model][Gemma4] Fuse
+post-attention residual add into pre-FFN RMSNorm', #53273, 2026-12-02), +215
+commits from 1687c2e0aa. Wheel 0.35.0rc1.dev86+g631cab71e cu132: the version
+line moved 0.34.1 -> 0.35.0 and the dev counter rolled back to 86, x86_64 HEAD
+200. That base's metadata.json (under `<sha>/cu132/vllm/`) points the wheel FILE
+at the sha root, `/<sha>/vllm-0.35.0rc1.dev86%2Bg631cab71e-cp38-abi3-manylinux_2_28_x86_64.whl`,
+with no cu132/ segment in the file path: urljoin the `path` field, do not
+hand-build the URL. Expected post-install banner dev95 = wheel dev86 + 9
+patches (the convention held at dev285->294 and dev345->354). Branch
+qwen38-pp-631cab71e6 tip bb199515da, tree
+c76a5004b934ce65f77c42d2b7506f3047f755ca, wt-rebase-1202 / wt-pristine-1202.
+
+CONFLICTS: zero, 9/9 with plain `git am --keep-non-patch`. Four of the 16 chain
+files carry upstream churn in the range (vllm/envs.py comment only,
+mamba/abstract.py +8 lines from #65510, platforms/interface.py,
+qwen4_exp/common/ngram_embedding.py from #70786) and none of it lands inside a
+hunk region of ours.
+
+CHAIN IDENTITY vs fb2ee4ea84:
+- Same 16-file set, 1805 change-lines on both sides, per-file numstat identical.
+- Each per-file diff is byte-identical to the old chain's once the `index` line
+  and the `@@` offsets are dropped. The only real drift is blob hashes and hunk
+  start offsets (+1 line in envs.py, +8 in mamba/abstract.py, +10 in
+  platforms/interface.py).
+- patch-id 9/9 equal raw under --stable, and also 9/9 under --unstable, so there
+  is no context drift and no normalization was needed. CORRECTION to the 11-27
+  note: patch-id ignores hunk headers entirely. Measured on patch 9, shifting the
+  -start, the +start, or the function-context text leaves both ids unchanged. A
+  differing id therefore means differing content, and @@ normalization is a
+  no-op rather than a rescue.
+- Exports (from /tmp/exports-1202, now the published patches/ set): file names
+  identical, From: lines differ only in the commit sha, Date lines unchanged,
+  messages byte-identical, zero hits for 1687c2e0aa / fb2ee4ea84 / bb20b6dad.
+- Parity gate: wt-pristine-1202 at the base with plain `git am`, 9/9, head
+  a8325349e7, tree c76a5004b934ce65f77c42d2b7506f3047f755ca, equal to the branch
+  tree. range-diff branch vs am: 9 `=`. Pristine reset back to the base.
+- Lint: ruff pin unchanged base to base (.pre-commit-config.yaml rev f368fb366f
+  = v0.17.2). ruff check and ruff format --check clean on all 16 files.
+- tools/pre_commit/check_docstring_style.py unchanged in the range (only
+  check_agent_files.py, check_label_rules.py and mypy.py moved) and the chain
+  content is identical to the certified 11-29 chain, so no docstring work.
+
+ABSORPTION: 11 probes over 1687c2e0aa..631cab71e6 (VLLM_QWEN4EXP_,
+expand_draft_logits, mtp_draft_vocab_ids, FADV_DONTNEED, fadvise, drop_cache,
+VLLM_MAMBA_CHECKPOINT_BLOCK_PIN, get_mamba_checkpoint_grid,
+get_mamba_prefill_checkpoint_alignment, pp_transport, hidden_scale), all empty.
+Controls: -S"SingleRankGroup" returns 1 in the same window (28c91b69e6), and the
+same probe style finds every one of our strings across our own chain range, so
+the pickaxe ran on the right commits. Five probes are present at BOTH bases with
+the same file counts (fadvise and FADV_DONTNEED in unrelated loaders,
+get_mamba_prefill_checkpoint_alignment is the interface the pin hooks,
+pp_transport and hidden_scale unrelated), which is presence, not a landing.
+Nothing retired; the draft-vocab program is still unmerged upstream.
+
+PIN after #65510: no re-home needed. The veto still sits in the one shared
+`_get_mamba_checkpoint_alignment_info` (mamba/abstract.py:128) and both readers
+route through it (get_mamba_prefill_checkpoint_alignment:155,
+get_kv_cache_checkpoint_alignment:188). The platform hook is unchanged
+(platforms/interface.py:987 reads `VLLM_MAMBA_CHECKPOINT_BLOCK_PIN`) and the
+block-size negotiation below it (interface.py:1219) is untouched in the range, so
+the pin is still required. PLE: #70786 moved weight registration to a new
+`register_embedding_weight` in qwen4_exp/common/ple.py and added a pinned-scale
+guard in the nvfp4 branch. Patch 4 rewrites only
+`_resolve_ple_embedding_method`, inherits the new helper with no edit, and the
+chain does not touch ple.py at all.
+
+SERVE LINE: vllm-serve-parse against wt-rebase-1202, serve-4x-1m.sh at defaults
+(LPT=2048 BLOCKPIN=1 HOP=1 CAPS=1 EXT_KV=0 SPEC=mtp): 42-element argv, 41 fed to
+the parser, UNRECOGNIZED none. Resolved block_size=1616,
+long_prefill_token_threshold=2048, prefix_cache_retention_interval=12928,
+prefix_match_unit=16, moe_backend=humming, kv_cache_dtype=fp8,
+gpu_memory_utilization=0.9453, enable_extensible_kv_cache=false, mtp with
+num_speculative_tokens=4, use_replayssm=false, enable_prefix_caching=true. Same
+shape and the same resolved values as the 11-29 base; no flag removed or renamed
+in the range. `--max-num-batched-tokens 9728` is still not in the script (its
+header documents the appended-args rule), so every launcher must keep appending
+it. No changed default in vllm/config can move this launch: the churn is
+sparse-MLA ShardQ (DeepSeek and GLM only), a DP coordinator startup timeout, and
+docstring edits; scheduler.py defaults untouched.
+
+CPU GATE, back to zero failures: under CUDA_VISIBLE_DEVICES="" both trees now
+skip what used to fail. Branch 434 pass / 436 skip / 0 fail (870 collected),
+pristine 374 / 436 / 0 (810). Delta 60, exactly ours: dense_w8a8 28,
+kv_block_size_pin 12, drop_cache 8, config 7, mtp_draft_vocab 2, pp_int8_hop 2,
+ple 1 (name list /tmp/ours-1202.txt, set-identical to last cycle's 60).
+Name-level gate on the verbose logs: 0 lost upstream names, 0 status flips
+across the 809 shared ids, all 60 ours-only tests PASSED. The 11-29 workaround
+(about 113 hard GPU failures on any tree) is obsolete: upstream added
+`@requires_qsa_kernels` guards to test_qsa_reference.py (94e09ea83c, 44693d5111)
+and split test_hc_ops.py's marker into `requires_tcgen05` (55298a8a22). Runner
+note: 5 of the 18 CPU paths exist only on our branch (test_safetensors_drop_cache,
+test_dense_w8a8, test_kv_block_size_pin, test_mtp_draft_vocab, test_pp_int8_hop),
+so the pristine run takes 13 paths. Both AMD qsa files stay --ignore'd. Upstream
+shared suite grew 784 -> 810.
+
+BOOT WATCH dev95 (dev86 wheel + 9). Four qwen4_exp commits in the range.
+94e09ea83c (#58449) fuses the draft metadata update for the QSA side cache and
+44693d5111 (#71242) re-powers the QSA raw-key ring; both act on our exact MTP-4
+with fp8 QKV QSA config, so window, acceptance and match are hypotheses until
+re-measured (n7 on medians of at least 2 draws, per the 11-29 rule). 55298a8a22
+(#70750) adds fused HC up-projection routes, checked and cleared: the CuTe path
+needs capability 90 or family 100, and the Triton long-prefill route is still
+behind `is_device_capability(90)` with a num_tokens >= 512 threshold, so sm_80
+keeps the unfused F.linear plus hc_gate_mix path. b11d81e1eb (#70786) changes PLE
+table allocation and the preload daemon; this boot does not use the DP-shared
+preload path, so watch the fp8 PLE claim line at weight load. Mamba and pool:
+8f01832a3f (#65510) moves the ReplaySSM ring trackers into the mamba page (boot
+keeps use_replayssm=False, but the page layout function changed, so re-read the
+`kv cache group sizes (3232, ...)` literal), 8e7295ed44 (#70838) retains decode
+states at common cache-block boundaries in single_type_kv_cache_manager (+55
+lines, the pool literal 5,340,298 is the number to watch), 1f5c76b476 (#64621)
+routes short GDN prefill through FlashInfer's regular path when FlashInfer GDN is
+selected at all. Stale-.so caveat repeats: every CUDA change in the range is
+absent from the Aug binaries symlinked into these worktrees, the GPU-visible
+behavior arrives only with the dev86 wheel.
+
+HARD GATES for the next cert, unchanged: 'PP transport: NCCL' literal, groups
+(3232,3232,3232,3232,8,3232) literal, pool 5,340,298, hop claim 1 with guard 0,
+vocab 49508, LPT 2048, needles 9/9.

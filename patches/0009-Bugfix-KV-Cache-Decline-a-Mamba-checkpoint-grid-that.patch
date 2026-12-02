@@ -1,4 +1,4 @@
-From fb2ee4ea84fb776c1bb0a4e85d7f313ccf0b07ce Mon Sep 17 00:00:00 2001
+From bb199515da2cded0ca8ea3fbe8b90fc1bc2aba5f Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 19 Nov 2026 23:44:56 +0100
 Subject: [PATCH 9/9] [Bugfix][KV Cache] Decline a Mamba checkpoint grid that
@@ -439,7 +439,7 @@ index 0000000000..d5846243d9
 +    assert hash_block_size == 16
 +    assert RETENTION_INTERVAL % scheduler_block_size == 0
 diff --git a/vllm/envs.py b/vllm/envs.py
-index f69460a0c8..208d9b5a13 100644
+index 519294473f..6b45a36df1 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
 @@ -133,6 +133,7 @@ if TYPE_CHECKING:
@@ -450,7 +450,7 @@ index f69460a0c8..208d9b5a13 100644
      VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
      VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
      VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
-@@ -1180,6 +1181,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1181,6 +1182,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_QWEN4EXP_PP_INT8_HOP": lambda: (
          os.getenv("VLLM_QWEN4EXP_PP_INT8_HOP", "0").lower() in ("1", "true")
      ),
@@ -466,10 +466,10 @@ index f69460a0c8..208d9b5a13 100644
      # weights, dynamic per-token activations) through CUTLASS instead of the
      # bf16 GEMV. Measured 1.39-1.67x on CMP 170HX at every decode batch;
 diff --git a/vllm/model_executor/layers/mamba/abstract.py b/vllm/model_executor/layers/mamba/abstract.py
-index b41eade578..ca251910ab 100644
+index 6d2ccfd8a3..4f1aa6d6ad 100644
 --- a/vllm/model_executor/layers/mamba/abstract.py
 +++ b/vllm/model_executor/layers/mamba/abstract.py
-@@ -120,6 +120,8 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
+@@ -128,6 +128,8 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
  def _get_mamba_checkpoint_alignment_info(
      vllm_config: VllmConfig,
  ) -> tuple[int | None, bool]:
@@ -478,7 +478,7 @@ index b41eade578..ca251910ab 100644
      if not vllm_config.cache_config.enable_prefix_caching:
          return None, False
      layers = get_layers_from_vllm_config(
-@@ -136,7 +138,10 @@ def _get_mamba_checkpoint_alignment_info(
+@@ -144,7 +146,10 @@ def _get_mamba_checkpoint_alignment_info(
              return None, False
          alignment = lcm(alignment, layer_alignment)
          requires_grid |= layer.requires_grid_checkpoint_alignment
@@ -490,7 +490,7 @@ index b41eade578..ca251910ab 100644
  
  
  def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | None:
-@@ -145,7 +150,9 @@ def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | Non
+@@ -153,7 +158,9 @@ def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | Non
      Returns `None` when prefix caching is disabled, when no Mamba layers are
      registered, or when any Mamba layer cannot export internal prefill
      checkpoints: the scheduler takes internal checkpoints only when every
@@ -502,10 +502,10 @@ index b41eade578..ca251910ab 100644
      alignment, _ = _get_mamba_checkpoint_alignment_info(vllm_config)
      return alignment
 diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
-index d0790b78a7..fcb72260cb 100644
+index b4ca7c488d..145cc2df74 100644
 --- a/vllm/platforms/interface.py
 +++ b/vllm/platforms/interface.py
-@@ -973,6 +973,49 @@ class Platform:
+@@ -983,6 +983,49 @@ class Platform:
          if cache_config.mamba_page_size_padded is not None:
              cache_config.mamba_page_size_padded = shared_page
  

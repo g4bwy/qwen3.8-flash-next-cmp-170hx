@@ -1,4 +1,4 @@
-From cc35967b949d7d1abce0f062c5afea0217387987 Mon Sep 17 00:00:00 2001
+From 1d21cef827fd9091d1c02208595a39ac32ae03f8 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 22 Oct 2026 23:52:14 +0200
 Subject: [PATCH 6/9] [Perf][MTP] Score the Qwen4Exp draft head with W8A8 int8
@@ -74,7 +74,7 @@ index 956fd311f6..ecd80e73b4 100644
 +    assert seen == [(torch.float32, False), (torch.bfloat16, True)]
 +    assert not hasattr(fp32_layer, "_draft_w8a8")
 diff --git a/vllm/envs.py b/vllm/envs.py
-index d72a971b84..840718d427 100644
+index 0acb3c069b..94f45fc15c 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
 @@ -130,6 +130,7 @@ if TYPE_CHECKING:
@@ -85,7 +85,7 @@ index d72a971b84..840718d427 100644
      VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
      VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
      VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
-@@ -1177,6 +1178,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1178,6 +1179,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_QWEN4EXP_PP_INT8_HOP": lambda: (
          os.getenv("VLLM_QWEN4EXP_PP_INT8_HOP", "0").lower() in ("1", "true")
      ),

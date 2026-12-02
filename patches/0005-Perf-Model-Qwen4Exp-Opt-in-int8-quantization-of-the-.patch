@@ -1,4 +1,4 @@
-From b8458284e832336a2300f92fda5ea4026da5def8 Mon Sep 17 00:00:00 2001
+From 6c0154e8d10c22cddfec480c09194128b1e7dc4f Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 16 Oct 2026 11:21:02 +0200
 Subject: [PATCH 5/9] [Perf][Model][Qwen4Exp] Opt-in int8 quantization of the
@@ -92,7 +92,7 @@ index 0000000000..9ea255101b
 +        "and breaks profile_run under VLLM_QWEN4EXP_PP_INT8_HOP"
 +    )
 diff --git a/vllm/envs.py b/vllm/envs.py
-index e3e6bd323b..d72a971b84 100644
+index 305249da6a..0acb3c069b 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
 @@ -129,6 +129,7 @@ if TYPE_CHECKING:
@@ -103,7 +103,7 @@ index e3e6bd323b..d72a971b84 100644
      VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
      VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
      VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
-@@ -1173,6 +1174,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1174,6 +1175,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_SAFETENSORS_DROP_CACHE": lambda: (
          os.getenv("VLLM_SAFETENSORS_DROP_CACHE", "0").lower() in ("1", "true")
      ),

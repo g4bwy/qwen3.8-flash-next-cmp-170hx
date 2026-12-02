@@ -1,4 +1,4 @@
-From c2714d864ccc32e34fdc20e3a8f2fff6e4d84018 Mon Sep 17 00:00:00 2001
+From 2d5f9dffe373c4b3296056884512a46bdc2945b6 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 23 Oct 2026 10:09:31 +0200
 Subject: [PATCH 7/9] [Perf][Qwen4Exp] Score dense BF16 linears as W8A8 int8 on
@@ -342,7 +342,7 @@ index 0000000000..42ee27b2e5
 +        method.apply(_linear(n=n, k=k), x)
 +        assert calls == [("bf16", 2, 1024)]
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 840718d427..d0e67361bd 100644
+index 94f45fc15c..2911e1dcb2 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
 @@ -131,6 +131,7 @@ if TYPE_CHECKING:
@@ -353,7 +353,7 @@ index 840718d427..d0e67361bd 100644
      VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
      VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
      VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
-@@ -1186,6 +1187,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1187,6 +1188,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_QWEN4EXP_DRAFT_W8A8": lambda: (
          os.getenv("VLLM_QWEN4EXP_DRAFT_W8A8", "0").lower() in ("1", "true")
      ),
