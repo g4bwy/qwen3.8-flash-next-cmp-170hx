@@ -632,3 +632,282 @@ Local, `logs/smoke-container/session2/`: the whole box directory plus `b4-trace.
 Experiment branches `unsplit-lab` and `unsplit-probe-lab` remain in the served repo;
 production serves `bb199515da`, tree `c76a5004b934ce65f77c42d2b7506f3047f755ca`,
 `last_good` promoted 16:31:45Z, health 200, no drop-in, launcher line clean.
+
+## Session 3 (2026-12-03): arm C merged the census and lost the wall
+
+Runner: `0004-session3.sh` (box-resident, OPS-AGENT THE RULE 5). Two fires. Fire 1 ran
+17:20:10 to 18:11:17 UTC: S1, S2, S3 with its correctness triple, S4, then a script fault
+inside the S4 cell teardown, which the exit trap answered by restoring the shipped tree.
+Fire 2 ran 18:16:52 to 18:28:32 with `--boots S5`, exit 0, tarball written. Production ends
+on `bb199515da`, health 200, no drop-in, launcher line clean. No CUPTI window on any boot,
+per session 2 7.
+
+### 0. Arm trees
+
+| tree | commit | tree hash | built on | used by |
+|---|---|---|---|---|
+| shipped | `bb199515da` | `c76a5004b9` | `wt-rebase-1202` | S1, S2, S5, restore |
+| `unsplit-lab` (counter) | `55caef5ca1` | `2245512fb5` | shipped | parent of `armC-lab` |
+| `armC-lab` (counter + align) | `bfb6702ead6f30b7e7dfe8ae5aa239cb5745bf78` | `b433b5912d1732a81321522b93cfa7f60c4d5977` | `unsplit-lab` | S3 |
+| `unsplit-probe-lab` (probe + counter) | `b879aacebe` | `ecd55ff7ce` | probe `eb63822b56` | superseded |
+| `armC-probe-lab` (align + counter + probe, odd drain) | `932c00e1a31f990f7f4f3d08b237ac01cbe36577` | `08df253ab8142fe0587dcc69eae7e88c873f2d1b` | `armC-lab`, probe cherry-picked from `eb63822b56` | S4 |
+
+The align patch is 20 code lines (12 in `vllm/v1/core/sched/async_scheduler.py`, 6 in
+`vllm/envs.py`) plus 82 lines of CPU test. The gate is `VLLM_PP_PHASE_ALIGN`, which drops the
+`DECODE` from the name SPEC 2 wrote. The arming moved out of `_update_after_schedule` into
+`AsyncScheduler._next_decode_eligible_step`, so the arm C trees read the fence at `:65` and the
+helper at `:19-26`; SPEC 2's `async_scheduler.py:55` still points at the shipped tree.
+
+    next_decode_eligible_step = ((current_step + 2 * step - 1) // step) * step,  step = decode_stagger
+
+SPEC 2 wrote that formula, and it is the one shipped here. Rounding the armed value is not
+cosmetic. Rounding `current_step` to the next boundary instead gives a fence 3 steps ahead of a
+decode at step 17, which is inside the `pp_size` spacing the worker ring needs, because the ring
+consumes step T's sampled-token broadcast at T + `pp_size`
+(`vllm/v1/worker/gpu/pp_utils.py:60-88`). The armed-value form cannot go below `step` spacing by
+construction, and a test walks 40 steps to hold it there. The session brief expected a stream
+armed on step 17 to read 20; 20 is three steps ahead of 17 and breaks the rule above, so the tests
+assert 24, and the SPEC 2 formula stands as written.
+
+CPU state before the box: 57 passed in `tests/v1/core/test_async_scheduler.py` on `armC-lab`
+(52 existing plus 5 new), 68 passed there plus `tests/model_executor/layers/test_moe_union_probe.py`
+on `armC-probe-lab`, ruff check and format clean on both. The guard test asserts that with no
+`VLLM_PP_PHASE_ALIGN` in the environment every fence equals `current_step + decode_stagger` for
+24 steps, so the default path is the shipped expression.
+
+The two-stream merge, from the engine-loop test, rows per dispatched call:
+
+    OFF  16 16 0 0 5 5 0 0 5 5 0 0 5 5 0      two real calls per cycle, one stream each
+    ON   16 16 0 0 0 0 0 10 0 0 0 10 0 0 0    one real call per cycle, both streams
+
+The drain period on the probe tree is now 31 forwards, one commit, 5 lines. Reason, in the code:
+`step` counts token-bearing forwards, and the rows class repeats every `pp_size/2` forwards, so
+32 forwards is 16 cycles, an exact multiple of the class period, and the drain sampled one class
+forever. 31 is odd, so consecutive drains take alternate classes.
+
+| boot | role | tree | unit env | probe | CUPTI | pool tokens | deploy s |
+|---|---|---|---|---:|---:|---:|---:|
+| S1 | control | `bb199515da` | - | no | no | 5,340,298 | 188 |
+| S2 | control | `bb199515da` | - | no | no | 5,340,298 | 189 |
+| S3 | arm C | `bfb6702ead` | `VLLM_PP_PHASE_ALIGN=1` | no | no | 5,340,298 | 185 |
+| S4 | arm C + probe | `932c00e1a3` | `VLLM_PP_PHASE_ALIGN=1 VLLM_MOE_UNION_PROBE=1` | yes | no | 5,337,313 | 188 |
+| restore | shipped | `bb199515da` | - | no | no | 5,340,298 | 188 |
+| S5 | control | `bb199515da` | - | no | no | 5,340,298 | 188 |
+
+All six read `max_num_batched_tokens': 9728`, `Setting attention block size to 3232`,
+`kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)`, `speculative_config=SpeculativeConfig(method='mtp'`,
+`error_lines=0`, `health_http=200`, banner `v0.35.0rc1.dev95+gbb199515d` (caveat recorded in every
+boot file: the banner moves only on a wheel install, so provenance is the head and tree pair).
+`zero_token_metric_lines=1` and `align_env_lines=1` on S3 and S4 only, the latter read from
+`/proc/<MainPID>/environ`. `profile_route_lines=0` and `unit_env=` empty on all three shipped
+boots and on the restore.
+
+### 1. Session validity: VOID for timing, and why the cell gate is the wrong gate here
+
+Control pair S1 and S2: win avg drift 3.55% against the 2.0% gate, in-rate drift 0.59%. The
+session is void for timing under SPEC 3, and `SESSION-VOID-FOR-TIMING` is in the STATUS log.
+
+Two more things moved, and they name the cause. `match` read 93 and 82 on the two shipped
+controls, and `acc len` read 4.49 and 4.46, so both failed the SPEC 3 valid-cell gates, while
+the closing control S5 on the same tree read match 100 and acc 4.96 and win 61.8. Nothing is
+wrong with the box: salts 167320 and 167321 drew a low-acceptance prompt pair and 167324 drew a
+good one, which is the salt law of `memories/salt-law-and-stepwatch.md` again.
+
+| column | S1 | S2 | S5 | spread |
+|---|---:|---:|---:|---:|
+| win avg | 55.4 | 57.4 | 61.8 | 10.8% |
+| acc len | 4.49 | 4.46 | 4.96 | 10.8% |
+| match | 93 | 82 | 100 | 18% |
+| plateau cycle ms | 44.69 | 46.04 | 42.02 | 8.9% |
+| plateau gen tok/s | 735.0 | 697.8 | 826.0 | 16.3% |
+| in tok/s | 12,766 | 12,691 | 13,270 | 4.5% |
+| TTFT s | 263.9 | 266.3 | 265.2 | 0.9% |
+
+The pre-registered pair gate failed, so the timing claim below is reported as a falsification,
+not as a candidate win, and it is carried by the one column that is content-free: wall per
+emitted token. That column is cycle ms divided by tokens per cycle, and it is the ratio arm C's
+prediction was written in.
+
+### 2. Rows
+
+n7 at `--ctx 1000000 --fills 67 --concurrency 7 --decode 4096`, one draw per boot, plus the cold
+c1 null on the S3 boot. `cycle` is from the dispatched-call rate on the counter boots and from
+two forwards per cycle on the shipped boots, which is the same number while the split stands.
+The S4 row is rebuilt from `CELL-END-167323` and `n7-167323.log`: the script fault landed between
+them and `emit_row` never ran for S4.
+
+| boot | tree | wall s | in tok/s | TTFT s | win avg | sust | acc | accwin | match | preempt | dzero | dforwards | plateau gen | fwd/s | noop/s | calls/s | noop share | cycle ms | tok/cycle | ms per emitted token |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| S1 | control | 362.0 | 12,766 | 263.9 | 55.4 | 800 | 4.49 | 4.986 | 93 | 0 | absent | 2328 | 735.0 | 44.8 | absent | absent | absent | 44.69 | 32.8 | 1.363 |
+| S2 | control | 364.2 | 12,691 | 266.3 | 57.4 | 729 | 4.46 | 5.000 | 82 | 0 | absent | 2234 | 697.8 | 43.4 | absent | absent | absent | 46.04 | 32.1 | 1.434 |
+| S3 | arm C | 348.3 | 13,269 | 264.5 | 58.7 | 752 | 4.89 | 4.987 | 86 | 0 | 2535 | 905 | 725.3 | 20.9 | 62.7 | 83.6 | 0.750 | 47.84 | 34.7 | 1.379 |
+| S4 | arm C + probe | 356.4 | 12,967 | 262.4 | 58.9 | 765 | 4.55 | absent | 98 | 0 | 3906 | 1362 | 714.9 | 21.7 | 65.2 | 86.9 | 0.751 | 46.05 | 32.9 | 1.400 |
+| S5 | control | 348.3 | 13,270 | 265.2 | 61.8 | 869 | 4.96 | 4.993 | 100 | 0 | absent | 1759 | 826.0 | 47.6 | absent | absent | absent | 42.02 | 34.7 | 1.211 |
+| S3 c1 | arm C, cold | 87.9 | 11,211 | 67.5 | 200.7 | 209 | 4.97 | 4.98 | 100 | 0 | 2475 | 826 | 203.9 | 40.8 | 122.4 | 163.1 | 0.750 | 24.52 | 5.0 | 4.904 |
+
+Control median ms per emitted token 1.363. Arm C reads 1.379 and 1.400, so 1.2% and 2.7% worse.
+SPEC 2 arm C predicted 29 to 34 ms per 35-token cycle, which is 0.83 to 0.97 ms per emitted
+token, and 1020 to 1200 agg. Measured 46.05 to 47.84 ms per cycle, 1.38 to 1.40 ms per token.
+The prediction missed by 43 to 67%.
+
+### 3. The census gate passed, on two instruments, on the timing boot
+
+SPEC 2 arm C put the census first: "do not take timing rows until the census gate passes".
+
+1. `vllm:zero_token_steps_total` at the S3 plateau: 62.7 no-op calls per second against 20.9
+   forwards, so the no-op share is 0.750 and the real-call share 0.250. That is one real call in
+   four dispatched calls, which is the merged prediction. Session 2 measured 0.500 on both of its
+   counter boots, and S4 here read 0.751, the same structure with the classes merged. Whole-cell
+   shares 0.737 and 0.741 sit below the plateau for the reason session 2 gave: prefill fills most
+   of the cell and every prefill call carries tokens.
+2. Token-bearing dispatches per cell: 905 and 1362 on the two align boots against 2328, 2234 and
+   1759 on the three shipped boots, for the same 4.62 M prompt tokens and about the same emitted
+   work. The same decode work reached the workers in roughly half the calls.
+3. Probe class census on S4: 248 accepted drains, 0 rejected, 62 per rank on all four ranks, and
+   the rows classes are `35` x100, `5` x60, `15` x8, then the prefill chunk classes 2048, 2368,
+   2393, 4096, 7616, 9600, 9728. There is no `rows=25` drain and no `rows=10` drain anywhere in
+   the window. The two classes that made the 0002 census are gone.
+4. Drain spacing: the rows=35 drains land at steps 651, 682, 713, 744, all four ranks together,
+   31 forwards apart, which is the odd-period fix working as designed.
+5. The c1 null on the same arm C boot held its structure: 0.750 no-op share, 24.52 ms per cycle,
+   5.0 emitted tokens per cycle at acc 4.97. One stream, one real call per cycle, unchanged, as
+   SPEC 2 arm C expected.
+
+So: the cadence patch does what it claimed. Seven streams that sat in two phase classes now sit in
+one, and they share a 35-row call. SPEC 1.2's absorbing-split claim is confirmed from the other
+side, and the fence rounding is a working unifier.
+
+### 4. U(35), the first direct read, and the arithmetic that killed the arm
+
+The odd drain period is what makes this possible; every previous probe boot sampled 5 or 10 rows
+only. From the 100 accepted `rows=35` drains on S4, distinct routed experts per layer-step:
+
+| class | drains | U per layer mean | p50 | p90 | min | max | random reference | locality ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| rows=5 (1 stream) | 60 | 33.60 | 33.5 | 40.1 | 26.5 | 41.8 | 47.7 | 0.705 |
+| rows=15 (3 streams) | 8 | 89.34 | 89.9 | 98.1 | 77.5 | 100.4 | 130.2 | 0.686 |
+| rows=35 (7 streams, merged) | 100 | 122.07 | 117.0 | 158.5 | 84.6 | 163.0 | 253.7 | 0.481 |
+
+Reference is 512 experts at `rows x topk` = rows x 10 assignments with uniform routing. The ladder
+now runs 0.705 at 5 rows, 0.69 at 10 rows (session 2 measured 62.81), 0.686 at 15, 0.481 at 35,
+against the 0.75 falling to 0.41 that SPEC 1.6 assumed. The measured U(35) is 122.07, and SPEC 1.6
+planned with 85 plus or minus 7.
+
+Put the measurement into the SPEC 1.6 model, per cycle:
+
+| quantity | split (today) | merged (measured) |
+|---|---:|---:|
+| real calls F per cycle | 2 | 1 |
+| union term, sum U | 147.3 (79.2 + 68.05) | 122.07 |
+| B = F x 9.668 + 1.830 x 7 + 0.23596 x sum U | 66.9 GB | 51.3 GB |
+| phi | 1.867 measured | 1.28 implied |
+| w | 42.98 measured, 42.0 to 46.0 this night | 46.05 to 47.84 measured |
+
+SPEC 2 predicted B = 41.4 to 44.2 GB for the merged cycle using U(35) = 85, and phi 1.45 to 1.75.
+With the union measured instead of guessed, the merge removes 23% of the bytes per cycle rather
+than the 34 to 38% the design expected, because the 35-row call reads 83% of the experts that the
+two split calls read between them (122.07 against 147.3). And the merge removes the second real
+call, which is where the overlap came from: the implied phi is 1.28 against the 1.867 that CUPTI
+measured on the split, so the bytes that disappeared were the bytes that two busy cards were
+reading at once. Net effect on the wall, zero.
+
+That is the finding, and it reverses SPEC 1.6's reading of the split. Two real calls per cycle is
+not a 2x waste. With pp_size = 4 the two classes are the pipeline's decode microbatches, and the
+cycle wall is set by how much of the four-stage ring is busy, not by how many times the weight set
+is read. The empty calls are cheap (0.070 ms of worker host time, session 1 1.2) and the busy cards
+are what pay.
+
+What the merge did and did not buy, in the model's own units. With U(35) measured, the merge removes
+15.6 GB per cycle, 23% of 66.9 GB. Had phi stayed at the 1.867 that CUPTI measured on the split, the
+model would predict w = 51.28 / (0.855 x 1.867) = 32.1 ms. The wall measured 46.9 ms, which implies
+phi of 1.28 at g = 855 GB/s or 1.37 at g = 796 GB/s, the same-session band that session 2 4 reported.
+Read that way the finding is short: the second real call per cycle was where the pipeline's overlap
+came from, so removing it removed the concurrency that was paying for the bytes. Arm C cannot be
+separated further without a phi measurement, which this session deliberately did not take.
+
+The merge also added one empty call per cycle (3 against 2) and its wall rose by 1.4 to 3.2 ms, so
+arm D1's prize, the 1 ms sleep at `vllm/v1/engine/core.py:1943-1944`, stays unmeasured and no larger
+than the 2.9 ms per cycle that session 1 3 bounded.
+
+### 5. Correctness gates on the arm C boot (hard gates)
+
+A cadence change moves when sampled tokens reach the engine, so SPEC 2 arm C's gates ran on the
+same boot as the timing draw, after it.
+
+| gate | read | verdict |
+|---|---|---|
+| needles, `prefix_state_check` 3 trials serial plus 4-session concurrent | ok=9, bad=0, cold baseline 3/3, VERDICT pass, exit 0 | PASS |
+| cold c1 cell, salt 180802, fills 100 conc 1 dec 4096 | match 100, acc 4.97, accept_window on the boot 4.987, preempt 0, bg 0, TTFT 67.5 s at 985k ctx against the 66.9 to 67.7 band | PASS |
+| n7 cell on the same boot | match 86, acc 4.89 | below gate, and the two shipped controls that night read 93 and 82, while the same tree at salt 167324 read 100. Salt content, not the patch: the cold cell on the S3 boot read 100 |
+| ring invariant | no engine death, no NCCL timeout, bootmark identical across all six cells, `error_lines=0` and `traceback_lines=0` on both align boots, all six boots health 200 | PASS, the SPEC 2 loud-failure mode never appeared |
+| pool | arm C 5,340,298, identical to shipped; arm C + probe 5,337,313, minus 0.056%, the probe cost session 1 2.3 and session 2 measured | PASS |
+| acceptance window, `accept_window.py` | S1 4.986, S2 5.000, S3 4.987, S5 4.993 | in band on every boot that ran it |
+
+### 6. Verdict
+
+1. Arm C: census gate PASSED, timing gate FAILED. Not a candidate.
+   `experiments/0004-arm-c-phase-align.patch` is not exported and the THEORY.md ceiling is not
+   revised, both of which this session gated on a win. Branches `armC-lab` and `armC-probe-lab`
+   stay local with their bundles in `/tmp` on the box.
+2. SPEC 1.6 and SPEC 2 arm C are falsified for n7: the quarter-wall anchor does not exist. The
+   ceiling for any call-merging or byte-cutting lever at C7 is now bounded by this measurement,
+   not by the 66.9 GB model.
+3. The byte side of SPEC 1.6 is closed for n7 at C7: the wall did not follow bytes per cycle, so no
+   byte-cut lever pays there. What is left is the concurrency term this section names, and arm D1,
+   whose ceiling stays the 2.9 ms per cycle that session 1 bounded and that no boot has measured.
+4. SPEC 1.2's phase-latch mechanism stands, strengthened: phases latch, they are seedable by
+   prefill timing, and rounding the fence un-latches them within one decode.
+
+### 7. Measurement failures of this session
+
+1. Script fault cost the S4 row and the first S5. `fetch_probe_dumps` declared
+   `local tag=$1 f dir=$OUT/probe-dumps-$tag`, and bash expands every word of a `local` list
+   before it assigns any of them, so `$tag` was unbound and `set -u` killed the shell. It survived
+   in `accept_window` and `needles` only because their callers had a local of the same name in
+   dynamic scope. All three declarations are now split, and the cellstub runs the real
+   `fetch_probe_dumps` against fake files so the path is covered without an endpoint.
+2. `plateau_read` printed `tok_per_cycle` on the two-forwards-per-cycle basis for every boot, so
+   the align boots read 69.4 and 66.0, which is double the truth. Fixed to use the dispatched-call
+   basis where the counter exists; the corrected values, 34.7, 32.9 and 5.0, are in section 2, and
+   they land at 7 streams times the acceptance of each boot, which is the check.
+3. No probe exit dump exists for S4. `DUMP_EVERY` is 64 accepted samples and the cell reached 62
+   per rank, so `/tmp/moe-union-rank*.json` still holds session 2's B4 dumps, dated 16:22. Every U
+   number in section 4 comes from the `MOE-UNION` log lines and their `counts_b64` payloads.
+   `vllm-pp-trace-analyze probe` needs the dumps, so it had no input for this boot. A census boot
+   needs either `DUMP_EVERY` under the drain count of its cell or a longer plateau.
+4. `--decode 4096` at C7 does not guarantee a valid cell. The content gates moved 82 to 100 on
+   `match` and 4.46 to 4.96 on `acc len` across three boots of one tree, and the 2% pair gate
+   failed on the first pair. Judge the next night on ms per emitted token and read acc and match
+   per boot before any arm's rate.
+5. `accwin-S4` never ran, so S4 has no accept_window column.
+
+### 8. Next session
+
+Per the SPEC 4 tree, arm C read "census yes, timing flat", and the tree hands the night to D.
+Session 1 killed D2 and left D1 behind an instrument that now exists on any counter tree. Session 3
+priced the empty slot on the box at 1.7 to 3.2 ms. So:
+
+1. Three shipped controls, spaced salts, and report ms per emitted token as the target column.
+2. Arm D1 on a counter tree at the shipped cadence: skip the 1 ms sleep when the batch queue is
+   non-empty, env gate, census and plateau share on the same boot. Acceptance 2% on the target
+   column rather than 3%, since the control spread this night was 9% on cycle ms.
+3. One probe boot on the shipped cadence with the odd drain (arm C probe tree with
+   `VLLM_PP_PHASE_ALIGN` unset, which is the counter plus probe plus odd drain already built) to
+   close U(25) and U(10), the last two numbers SPEC 1.6 needs and the only path to a byte-side
+   lever.
+4. Arm B stays behind everything, for the C11 concurrency claim only. Arm C is closed, and
+   re-measuring C+D is worth nothing now that C's own wall is explained.
+
+### 9. Artifacts
+
+Box, `/home/vllm/stacks/qwen38-fn/`: `logs/session3/` (`STATUS.log` for fire 1 and the appended
+`STATUS.log` of fire 2 kept as `run2-STATUS.log` locally, `pre.txt`, `deploy-{S1..S5,restore}.log`,
+`boot-{S1..S5,restore}.txt`, `n7-{167320..167324}.log`, `c1-180802.log`, `cell-*.json`,
+`pool-*.csv` with the 5 s counters including zero_steps, `rows.tsv` plus the timestamped file from
+fire 1, `accwin-{S1,S2,S3,S5}.log`, `needles-S3.log`, `drains-167323.log`, `session3.tgz`), plus
+`logs/session3-driver.log` and `logs/session3b-driver.log` with `.pid` and `.rc`. Script:
+`benchmark-run/0004-session3.sh`, modes `--selftest`, `--cellstub`, `--boots <list>`.
+
+Local, `logs/smoke-container/session3/`: the box directory, `rows-s5.tsv`, `run2-*` for the second
+fire, and `probe-dumps-session2-b4-not-s4/` holding the four session-2 B4 dumps that were still in
+the box `/tmp`, named so no later reader takes them for S4 data.

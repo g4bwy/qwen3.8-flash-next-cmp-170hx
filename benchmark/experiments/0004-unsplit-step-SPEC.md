@@ -1,6 +1,9 @@
 # 0004: un-split step spec (follows 0002 FINDINGS)
 
-Status: DESIGN ONLY. No GPU, no container write, no endpoint load. Goal: cut bytes and wall per
+Status: arms E, A and C have run on the box (nights 1-3 of section 4 went out of order, C first).
+Results live in `0004-unsplit-step-FINDINGS.md`; where this file and the findings disagree, the
+findings win, and the corrections are marked as measured there or here. The design text below is
+kept as the pre-registered prediction. Goal: cut bytes and wall per
 n7 decode cycle at concurrency 7-11 on PP=4. Inputs: `0002-n7-diagnostic-FINDINGS.md`,
 THEORY.md Amendment 2026-12-03, code read at `wt-rebase-1202` (branch `qwen38-pp-631cab71e6`,
 tip `bb199515da`). Line numbers below are that tree. FINDINGS cites the container build's
@@ -88,10 +91,17 @@ absorbing: request churn re-draws phases but never concentrates them.
 ### 1.6 The model every prediction uses
 
 `w = B / (g·phi)` with `B = F·9.668 + 1.830·N + 0.23596·sum(U)` per cycle, F = real forwards,
-N = streams. Constants: g = 855 GB/s, U(5)=26, U(10)=68.05, U(25)=79.2, U(35)=85 +/- 7 (>= U(25),
+N = streams. Constants: g = 855 GB/s (session 2 read 796 on the same shape, so treat g as a
+796-855 band and take it from the same night), U(5)=26, U(10)=68.05, U(25)=79.2, U(35)=85 +/- 7 (>= U(25),
 sharing keeps rising. Random at 35 rows is 255.3, and the measured ratio falls 0.75 -> 0.41).
 Today: F=2, B = 66.9 GB. Unified (C): F=1, B = 41.4-44.2 GB. Spread (4 real calls): F=4,
 B = 38.67+12.81+0.236·~230 = ~105.8 GB = 3.04 GB/token vs today 1.92: rejected on paper, no boot.
+
+Measured, 0004 session 3, and it breaks the model's use here: U(35) = 122.07 per layer over 100
+probe drains (locality ratio 0.481 against 253.7 random, U(15)=89.34, U(5)=33.60), so the merged
+cycle is B = 51.3 GB rather than 41.4-44.2, and its wall measured 46.05-47.84 ms against controls
+at 42.02-46.04 ms. w did not follow B. At C7 the cycle wall is not set by bytes per cycle, so no
+byte-cut lever pays there; see FINDINGS session 3 4.
 
 ## 2. Arms
 
@@ -145,17 +155,22 @@ from the launcher line. Restore deploy. Box-minutes: 60 (2 boots + 1 falsifier d
 
 ### Arm C: cadence experiment patch (the unifier, if E and A leave the split standing)
 
-- Patch `experiments/0004-phase-align.patch`, env gate `VLLM_PP_DECODE_PHASE_ALIGN=1` (default 0 =
-  byte-identical tree), 6 lines in `async_scheduler.py:__init__` and `:55`:
+- Patch, env gate `VLLM_PP_PHASE_ALIGN=1` (default 0 = byte-identical tree; session 3 shipped the
+  gate under this shorter name and did not export `experiments/0004-arm-c-phase-align.patch`, see
+  FINDINGS session 3 6). 20 code lines: the helper `AsyncScheduler._next_decode_eligible_step`
+  plus its call in `__init__` and at `async_scheduler.py:55`, and 6 in `vllm/envs.py`:
   `next_decode_eligible_step = ((current_step + 2 * step - 1) // step) * step` with `step =
   self.decode_stagger`, that is, round `current_step + step` up to the next multiple of 4. The
   fence keeps the >= pp_size spacing the worker ring requires (`pp_utils.py:78-88`) and every
   request converges to one global slot within one decode. Experiment branch only, no production
   claim.
-- Prediction C7: within one decode per stream all 7 join one class: census `0:0 0:0 0:0 7:35`,
-  F=1, B = 41.4-44.2 GB, U(35) counted directly (period 4 divides the 32-step drain, and now only
-  one class exists), phi 1.45-1.75, w 29-34 ms, agg 1020-1200 (design expectation +25%, the
-  FINDINGS quarter-wall anchor). Closure must hold: |g·phi·w / B_model - 1| <= 10%.
+- Prediction C7 (census half measured TRUE, wall half FALSE, see FINDINGS session 3 3 and 4):
+  within one decode per stream all 7 join one class: census `0:0 0:0 0:0 7:35`,
+  F=1, B = 41.4-44.2 GB, U(35) counted directly (the drain period has to be odd, or the drain
+  samples one class only: 0004 session 2 4, fixed in session 3), phi 1.45-1.75, w 29-34 ms, agg
+  1020-1200 (design expectation +25%, the FINDINGS quarter-wall anchor). Closure must hold:
+  |g·phi·w / B_model - 1| <= 10%. Measured: census yes (no-op share 0.750, rows=35 drains only),
+  B = 51.3 GB with U(35)=122.07, w = 46.05-47.84 ms, implied phi 1.28-1.37.
 - Also run c1 null (salt 1808xx) on the same boot: expect 1 real + 3 no-ops, phi ~1.0, unchanged.
 - Failure watch: a ring violation fails loudly (engine hang or NCCL timeout in minutes). Acceptance
   must stay 4.9-5.0 with match 100. TTFT within control band.
