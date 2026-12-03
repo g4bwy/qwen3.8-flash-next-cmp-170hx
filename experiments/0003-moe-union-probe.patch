@@ -1,0 +1,847 @@
+From eb63822b560cc1d155647f384385e6547d0b1a7d Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 10:47:01 +0100
+Subject: [PATCH] [Core][MoE] Count the distinct routed experts one engine step
+ reads
+
+The n7 cell on dev95 holds 913 tok/s against a THEORY.md band of 625 to 2,496,
+and the width of that band is one unknown: U, the number of distinct routed
+experts a 35-row decode step reads per layer. A small cross-stream union (the
+serial byte model is then already at its ceiling) and a partly filled pipeline
+(the model stands and more than one card streams) both explain 913, and only a
+direct count tells them apart. Kernel time cannot: at 35 rows the grouped
+kernels also pay per-block overhead, so the inversion could be biased either
+way. Spec: patchset-qwen38-pp benchmark/experiments/0002, section 3.2.
+
+Upstream's route to expert ids is closed on this lane. vllm/config/vllm.py
+refuses --enable-return-routed-experts at PP > 1, and experiment 0015's
+VLLM_MOE_FANOUT_PROBE hooks select_experts, which no captured decode forward
+reaches, so its 36.4 is a within-stream prefill figure.
+
+The probe counts on the device instead, inside the capture region. Each MoE
+layer of this stage zeroes one row of a persistent [local_layers, n_experts]
+counter and adds one per assignment, all static shapes, so a captured decode
+batch is counted at replay with no Python and no sync. The worker copies the
+matrix to the host once every 32 steps with one non-blocking transfer into a
+2-deep pinned ring and folds a slot once its copy event has completed, so no
+step waits for a read.
+
+VLLM_MOE_UNION_PROBE gates it and defaults to 0. With the gate off the two call
+sites are guarded by one boolean, no probe object exists and nothing is
+allocated, so the engine is the shipped tree.
+
+Sink, the part 3.2 left open. One structured line per accepted sample:
+MOE-UNION rank=<r> step=<n> rows=<N> topk=<k> accepted=1 distinct_total=<sum>
+per_layer=<min,max,mean> layers=<ok>/<local> rejected=<n> dropped=<n>
+b64_layer=<slot> counts_b64=<...>. counts_b64 is that one layer's 512 counts,
+zlib'd and base64'd, 184 to 440 characters at U between 46 and 255 and capped at
+2 KB. The full matrix, the per-layer distinct counts and the accept/reject
+totals go to /tmp/moe-union-rank<r>.json from atexit, from SIGUSR1, and every 64
+accepted samples, which is about every 75 s of n7 decode. Those three are the
+cheap choice: no engine shutdown hook and no new socket or endpoint, and the
+periodic write survives a kill.
+
+Deviations from the spec, each for a reason that would cost a boot without it:
+
+- int32 counters, not int16. CUDA has no guaranteed atomic add for int16, so an
+  int16 scatter could fail at capture, and 24 KB per drain costs nothing.
+- three device ops per layer rather than two: the ids are clamped before the
+  add, because a padding row carries expert id -1 and a negative index faults
+  the device. The same clamp caps ids past the buffer width, so EPLB physical
+  ids would pile into the last column; this lane runs EP=1 with EPLB off.
+- the hook sits at the MoERunner call that hands topk_ids to the experts
+  (runner/moe_runner.py:694), where the layer identity lives, not in
+  FusedMoERouter.select_experts: the router holds no layer index, so that site
+  cannot name the row, and the monolithic branch skips it entirely. Humming
+  experts derive from FusedMoEExpertsModular, so this lane takes the routed
+  path the hook covers.
+- the accept rule is per layer, and the row hint is the padded row count this
+  rank fed the model, taken where the drain runs. A sample keeps the layers
+  whose assignments equal rows x topk and drops the rest, and is rejected only
+  when no layer matches. Per layer rather than per sample because the last rank
+  also owns the drafter's MoE layer, which routes another number of rows: a
+  sample-wide rule would reject every n7 step on that rank.
+- the log prints per-layer min, max and mean per drain, not one line per 512
+  accepted samples, so a 60-step profile window is readable on its own. The
+  p50 and p90 the analysis wants come out of the JSON dump.
+
+11 CPU tests cover the gate default, the accept arithmetic on fake topk_ids,
+per-layer rows, the -1 clamp, the drain cadence, the reject path, the dump
+file, and that a closed gate allocates nothing. No GPU here, so the capture
+behaviour is argued from the ops used, not measured: static shapes only, no
+bincount, no .item(), no sync in the forward.
+---
+ .../layers/test_moe_union_probe.py            | 247 ++++++++++
+ vllm/envs.py                                  |   8 +
+ .../layers/fused_moe/moe_union_probe.py       | 424 ++++++++++++++++++
+ .../layers/fused_moe/runner/moe_runner.py     |   6 +
+ vllm/v1/worker/gpu/model_runner.py            |   4 +
+ 5 files changed, 689 insertions(+)
+ create mode 100644 tests/model_executor/layers/test_moe_union_probe.py
+ create mode 100644 vllm/model_executor/layers/fused_moe/moe_union_probe.py
+
+diff --git a/tests/model_executor/layers/test_moe_union_probe.py b/tests/model_executor/layers/test_moe_union_probe.py
+new file mode 100644
+index 0000000000..80149f530a
+--- /dev/null
++++ b/tests/model_executor/layers/test_moe_union_probe.py
+@@ -0,0 +1,247 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""CPU tests for the routed-expert union probe (VLLM_MOE_UNION_PROBE).
++
++The probe answers one question: how many distinct routed experts an engine step reads
++per layer. These hold the properties that make its numbers trustworthy, plus the
++promise that an unset variable leaves the engine alone.
++"""
++
++import array
++import base64
++import json
++import zlib
++
++import pytest
++import torch
++
++import vllm.envs as envs
++from vllm.model_executor.layers.fused_moe import moe_union_probe
++from vllm.model_executor.layers.fused_moe.moe_union_probe import (
++    DRAIN_EVERY,
++    MoeUnionProbe,
++    accept_rule,
++)
++
++N_EXPERTS = 32
++TOPK = 10
++TEN_EXPERTS = list(range(TOPK))
++
++
++class FakeMoEConfig:
++    def __init__(self, num_experts: int) -> None:
++        self.num_experts = num_experts
++
++
++class FakeLayer:
++    """Only the attributes the probe reads off a MoE runner."""
++
++    def __init__(self, global_layer: int, num_experts: int = N_EXPERTS) -> None:
++        self.layer_name = f"model.layers.{global_layer}.mlp.experts"
++        self.moe_config = FakeMoEConfig(num_experts)
++
++
++def route(rows: int, picks: list[int]) -> torch.Tensor:
++    """A [rows, topk] expert-id tensor, as one layer's select_experts returns."""
++    return torch.tensor(picks[: rows * TOPK], dtype=torch.int32).reshape(rows, TOPK)
++
++
++def add_layer(probe: MoeUnionProbe, global_layer: int) -> FakeLayer:
++    layer = FakeLayer(global_layer)
++    probe.register_layer(layer)
++    return layer
++
++
++def run_steps(forwards: list[tuple[FakeLayer, int]], rows: int, times: int) -> None:
++    for _ in range(times):
++        for layer, layer_rows in forwards:
++            moe_union_probe.record(layer, route(layer_rows, TEN_EXPERTS * layer_rows))
++        moe_union_probe.on_step(rows)
++
++
++@pytest.fixture
++def probe(monkeypatch) -> MoeUnionProbe:
++    monkeypatch.setattr(moe_union_probe, "capture_active", lambda: False)
++    instance = MoeUnionProbe()
++    instance.armed = True  # tests install no atexit hook and no signal handler
++    return instance
++
++
++@pytest.fixture
++def armed(monkeypatch, probe) -> MoeUnionProbe:
++    """A live probe behind the module entry points, as the engine sees it."""
++    monkeypatch.setattr(moe_union_probe, "ENABLED", True)
++    monkeypatch.setattr(moe_union_probe, "_probe", probe)
++    return probe
++
++
++def logged_samples(monkeypatch) -> list[str]:
++    lines: list[str] = []
++    monkeypatch.setattr(
++        moe_union_probe.logger, "info", lambda msg, *a, **k: lines.append(msg % a)
++    )
++    return lines
++
++
++def decode_counts(line: str) -> list[int]:
++    """Recover the counts_b64 payload of one MOE-UNION line."""
++    blob = line.rsplit("counts_b64=", 1)[1]
++    return list(array.array("i", zlib.decompress(base64.b64decode(blob))))
++
++
++def test_gate_defaults_off_and_parses_one(monkeypatch) -> None:
++    gate = envs.environment_variables["VLLM_MOE_UNION_PROBE"]
++    monkeypatch.delenv("VLLM_MOE_UNION_PROBE", raising=False)
++    assert gate() is False
++    monkeypatch.setenv("VLLM_MOE_UNION_PROBE", "1")
++    assert gate() is True
++
++
++def test_accept_rule_wants_one_complete_step() -> None:
++    # 35 rows x topk 10 in every local layer, as an n7 decode step gives.
++    assert accept_rule([350, 350, 350], 10, 35) == ([0, 1, 2], 35)
++    # A copy that landed inside a step leaves another step in some rows, and those
++    # layers drop out of the sample.
++    assert accept_rule([350, 350, 120], 10, 35) == ([0, 1], 35)
++    # The drafter's own MoE layer routes a different number of rows.
++    assert accept_rule([350, 350, 80], 10, 35) == ([0, 1], 35)
++    # A partial scatter is not a whole number of rows.
++    assert accept_rule([345, 345], 10, None) == ([], 0)
++    # This rank fed 35 rows, so a sample of 480 assignments is another step's.
++    assert accept_rule([480, 480], 10, 35) == ([], 35)
++    assert accept_rule([0, 0], 10, 35) == ([], 35)
++    assert accept_rule([], 10, 35) == ([], 0)
++    assert accept_rule([350, 350], 0, 35) == ([], 0)
++
++
++def test_accept_rule_without_a_row_hint_reads_rows_from_the_counts() -> None:
++    # A c1 window of 5 rows, plus one stale layer of a 3-row step.
++    assert accept_rule([50, 50, 50, 30], TOPK, None) == ([0, 1, 2], 5)
++    assert accept_rule([50, 50, 50], TOPK, None) == ([0, 1, 2], 5)
++
++
++def test_record_gives_each_layer_its_own_row(probe) -> None:
++    first = add_layer(probe, 0)
++    second = add_layer(probe, 1)
++    probe.record(first, route(3, TEN_EXPERTS * 3))
++    probe.record(second, route(3, [5] * (3 * TOPK)))
++
++    counts = probe.counts
++    assert counts is not None
++    assert counts.shape == (2, N_EXPERTS)
++    assert counts.sum(dim=1).tolist() == [3 * TOPK, 3 * TOPK]
++    assert counts.ne(0).sum(dim=1).tolist() == [TOPK, 1]
++    assert counts[1, 5].item() == 3 * TOPK
++    assert probe.layer_ids == [0, 1]
++    assert probe.topk == TOPK
++
++
++def test_record_recounts_a_row_on_the_next_step(probe) -> None:
++    layer = add_layer(probe, 7)
++    probe.record(layer, route(1, TEN_EXPERTS))
++    probe.record(layer, route(1, [31] * TOPK))
++
++    counts = probe.counts
++    assert counts is not None
++    assert counts.sum().item() == TOPK, "the row is zeroed before it is counted"
++    assert counts[0, 31].item() == TOPK
++
++
++def test_record_clamps_a_padding_row(probe) -> None:
++    """Expert id -1 marks padding and must never reach the device index. It lands on
++    expert 0 instead, which skews one column and keeps the step alive."""
++    layer = add_layer(probe, 0)
++    probe.record(layer, route(2, [-1] * TOPK + [7] * TOPK))
++
++    counts = probe.counts
++    assert counts is not None
++    assert counts.sum().item() == 2 * TOPK
++    assert counts[0, 0].item() == TOPK
++    assert counts[0, 7].item() == TOPK
++
++
++def test_drain_reports_one_accepted_sample(armed, monkeypatch) -> None:
++    logged = logged_samples(monkeypatch)
++    layers = [add_layer(armed, 0), add_layer(armed, 1)]
++    forwards = [(layer, 3) for layer in layers]
++
++    run_steps(forwards, rows=3, times=DRAIN_EVERY)
++    moe_union_probe.on_step(3)  # folds the slot drained one step earlier
++
++    assert armed.drains == 1, "one drain per DRAIN_EVERY steps"
++    assert (armed.accepted, armed.rejected, armed.dropped) == (1, 0, 0)
++    assert armed.distinct == [[TOPK], [TOPK]]
++    assert armed.matrix is not None and armed.matrix[0][:TOPK] == [3] * TOPK
++    samples = [line for line in logged if "accepted=1" in line]
++    assert len(samples) == 1, "one structured line per accepted sample"
++    line = samples[0]
++    assert line.startswith("MOE-UNION rank=")
++    assert "rows=3" in line and f"topk={TOPK}" in line
++    assert f"distinct_total={2 * TOPK}" in line
++    assert f"per_layer={TOPK},{TOPK},{float(TOPK)}" in line
++    assert "layers=2/2" in line and "b64_layer=0" in line
++    assert decode_counts(line) == armed.matrix[0], "the line carries one whole layer"
++
++
++def test_drain_keeps_only_the_layers_of_this_step(armed, monkeypatch) -> None:
++    logged = logged_samples(monkeypatch)
++    target = add_layer(armed, 0)
++    drafter = add_layer(armed, 48)
++    forwards = [(target, 5), (drafter, 2)]
++
++    run_steps(forwards, rows=5, times=DRAIN_EVERY)
++    moe_union_probe.on_step(5)
++
++    assert (armed.accepted, armed.rejected) == (1, 0)
++    assert armed.distinct == [[TOPK], []], "only the layer of this step is kept"
++    line = [entry for entry in logged if "accepted=1" in entry][0]
++    assert "layers=1/2" in line and f"distinct_total={TOPK}" in line
++
++
++def test_drain_rejects_a_sample_with_no_completed_layer(armed, monkeypatch) -> None:
++    logged = logged_samples(monkeypatch)
++    forwards = [(add_layer(armed, 0), 5)]
++
++    run_steps(forwards, rows=9, times=DRAIN_EVERY)
++    moe_union_probe.on_step(9)
++
++    assert (armed.drains, armed.accepted, armed.rejected) == (1, 0, 1)
++    assert armed.matrix is None, "a rejected sample is never published"
++    assert not [entry for entry in logged if "accepted=1" in entry]
++
++
++def test_dump_writes_the_matrix(armed, monkeypatch, tmp_path) -> None:
++    add_layer(armed, 0)
++    add_layer(armed, 1)
++    armed.distinct[0] = [TOPK, TOPK - 2]
++    armed.matrix = [[1, 2], [3, 4]]
++    target = tmp_path / "moe-union-rank0.json"
++    monkeypatch.setattr(moe_union_probe, "DUMP_PATH", str(target))
++
++    armed.dump("test")
++
++    payload = json.loads(target.read_text())
++    assert payload["rank"] == armed.rank
++    assert payload["local_layers"] == 2
++    assert payload["matrix_last"] == [[1, 2], [3, 4]]
++    assert [layer["global"] for layer in payload["layers"]] == [0, 1]
++    assert payload["layers"][0]["samples"]["p50"] == TOPK
++    assert payload["layers"][1]["samples"] == {"samples": 0}
++
++
++def test_unset_env_issues_no_op_and_allocates_nothing(monkeypatch) -> None:
++    monkeypatch.setattr(moe_union_probe, "ENABLED", False)
++    monkeypatch.setattr(moe_union_probe, "_probe", None)
++    layer = FakeLayer(0)
++
++    moe_union_probe.register_layer(layer)
++    moe_union_probe.record(layer, route(3, TEN_EXPERTS * 3))
++    moe_union_probe.on_step(3)
++
++    assert moe_union_probe.has_probe() is False, "the gate never builds a probe"
++
++    live = MoeUnionProbe()
++    live.armed = True
++    live.register_layer(layer)
++    moe_union_probe.record(layer, route(3, TEN_EXPERTS * 3))
++    assert live.counts is None, "a gate that is off issues no op and allocates nothing"
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 6b45a36df1..aecb438bfd 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -134,6 +134,7 @@ if TYPE_CHECKING:
+     VLLM_QWEN4EXP_DENSE_W8A8: bool = False
+     VLLM_QWEN4EXP_DENSE_W8A8_MIN_M: int = 512
+     VLLM_MAMBA_CHECKPOINT_BLOCK_PIN: bool = False
++    VLLM_MOE_UNION_PROBE: bool = False
+     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
+     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
+     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
+@@ -1190,6 +1191,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_MAMBA_CHECKPOINT_BLOCK_PIN": lambda: (
+         os.getenv("VLLM_MAMBA_CHECKPOINT_BLOCK_PIN", "0").lower() in ("1", "true")
+     ),
++    # Count the distinct routed experts one engine step reads, per layer, from inside
++    # the CUDA-graph capture region, so a captured decode batch is measurable at
++    # replay. Off by default, and when off nothing is allocated and no op is issued.
++    # See vllm/model_executor/layers/fused_moe/moe_union_probe.py.
++    "VLLM_MOE_UNION_PROBE": lambda: (
++        os.getenv("VLLM_MOE_UNION_PROBE", "0").lower() in ("1", "true")
++    ),
+     # Score the vocab-truncated MTP draft head with W8A8 int8 (per-channel
+     # weights, dynamic per-token activations) through CUTLASS instead of the
+     # bf16 GEMV. Measured 1.39-1.67x on CMP 170HX at every decode batch;
+diff --git a/vllm/model_executor/layers/fused_moe/moe_union_probe.py b/vllm/model_executor/layers/fused_moe/moe_union_probe.py
+new file mode 100644
+index 0000000000..92e1c57666
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/moe_union_probe.py
+@@ -0,0 +1,424 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Optional diagnostic: how many distinct routed experts one engine step reads.
++
++The grouped-expert kernels are bandwidth bound, so what a step pays for is the number
++of distinct experts its rows share, not the number of assignments. That count has only
++ever been bounded from kernel duration, which cannot tell a small cross-stream union
++from a partly filled pipeline. This probe counts it.
++
++Off unless `VLLM_MOE_UNION_PROBE=1`. When off, no buffer is allocated and this module
++issues no op.
++
++The counter is a persistent `[local_layers, n_experts]` device tensor with one row per
++MoE layer this pipeline stage owns. Inside the captured region a layer zeroes its own
++row then adds one per assignment, so a row holds the current step, and the counting
++also runs for a captured decode batch at replay, where no Python executes. The ops
++have static shapes: no `bincount`, no `.item()`, no sync.
++
++Once every `DRAIN_EVERY` steps the worker issues one non-blocking device-to-host copy
++of the matrix into a `RING_DEPTH`-deep pinned ring and folds a slot only once its copy
++event has completed, so no step waits for a read.
++
++A drained sample keeps only the layers whose assignment count equals `rows x topk`,
++and a drain that matches no layer is dropped. That is what rejects a sample whose copy
++landed inside a step, which async scheduling and the pipeline batch queue make
++reachable, and what leaves out the drafter's own MoE layer on the last rank.
++
++Each accepted sample prints one `MOE-UNION` line, whose `counts_b64` field carries
++one layer's count vector compressed to stay inside the line. The full per-layer
++matrix, the per-layer distinct counts and the totals land in
++`/tmp/moe-union-rank<r>.json` at exit, on SIGUSR1, and every `DUMP_EVERY` accepted
++samples.
++"""
++
++from __future__ import annotations
++
++import atexit
++import base64
++import json
++import os
++import signal
++import zlib
++from collections.abc import Sequence
++from typing import Any
++
++import torch
++
++import vllm.envs as envs
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++
++logger = init_logger(__name__)
++
++ENABLED = envs.VLLM_MOE_UNION_PROBE
++
++DRAIN_EVERY = 32
++RING_DEPTH = 2
++DUMP_EVERY = 64
++COUNTS_KEPT = 2048
++MAX_B64_CHARS = 2048
++DUMP_PATH = "/tmp/moe-union-rank{rank}.json"
++COUNTER_DTYPE = torch.int32
++
++
++def capture_active() -> bool:
++    try:
++        return torch.cuda.is_current_stream_capturing()
++    except Exception:
++        # No CUDA context: CPU tests and dry runs never capture.
++        return False
++
++
++def pipeline_rank() -> int:
++    try:
++        from vllm.distributed.parallel_state import get_pp_group
++
++        return get_pp_group().rank_in_group
++    except Exception:
++        return 0
++
++
++def accept_rule(
++    assignments: Sequence[int], topk: int, rows: int | None
++) -> tuple[list[int], int]:
++    """Split one drained sample into (layers that completed, rows they imply).
++
++    `assignments` holds, per local MoE layer, the number of routed assignments the step
++    made. A layer that took part counted exactly `rows x topk` of them, so a layer
++    holding another number belongs to an earlier step or to a forward of a different
++    size, and it is left out. With no row hint the rows come from the counts
++    themselves, as the most common whole multiple of topk. No matching layer means the
++    copy landed inside a step, and the sample is rejected.
++    """
++    if not assignments or topk <= 0:
++        return [], 0
++    if rows is None:
++        implied = [a // topk for a in assignments if a > 0 and a % topk == 0]
++        if not implied:
++            return [], 0
++        rows = max(set(implied), key=implied.count)
++    wanted = rows * topk
++    return [i for i, count in enumerate(assignments) if count == wanted], rows
++
++
++def layer_label(layer: Any) -> tuple[str, int, int]:
++    """Best effort (name, global layer id, expert count) for one MoE layer."""
++    name = getattr(layer, "layer_name", None)
++    text = str(getattr(name, "value", name or ""))
++    digits = [part for part in text.split(".") if part.isdigit()]
++    layer_id = int(digits[-1]) if digits else -1
++    moe_config = getattr(layer, "moe_config", None)
++    return text, layer_id, int(getattr(moe_config, "num_experts", 0))
++
++
++class MoeUnionProbe:
++    """Per-rank routed-expert counters, drained off the step's critical path."""
++
++    def __init__(self) -> None:
++        self.rank = pipeline_rank()
++        self.n_experts = 0
++        self.topk = 0
++        self.slots: dict[Any, int] = {}
++        self.layer_names: list[str] = []
++        self.layer_ids: list[int] = []
++        self.counts: torch.Tensor | None = None
++        self.ring: list[torch.Tensor] = []
++        self.events: list[Any] = []
++        self.in_flight: dict[int, tuple[int, int]] = {}
++        self.distinct: list[list[int]] = []
++        self.step = 0
++        self.drains = 0
++        self.accepted = 0
++        self.rejected = 0
++        self.dropped = 0
++        self.rows_seen: list[int] = []
++        self.matrix: list[list[int]] | None = None
++        self.sigusr1 = False
++        self.armed = False
++        logger.info_once(
++            "n7 union probe ACTIVE (VLLM_MOE_UNION_PROBE=1): rank %d, drain every "
++            "%d steps into a %d-deep pinned ring, sample accepted on "
++            "assignments == rows x topk.",
++            self.rank,
++            DRAIN_EVERY,
++            RING_DEPTH,
++        )
++
++    def register_layer(self, layer: Any) -> None:
++        if layer in self.slots:
++            return
++        text, layer_id, n_experts = layer_label(layer)
++        self.slots[layer] = len(self.layer_names)
++        self.layer_names.append(text)
++        self.layer_ids.append(layer_id)
++        self.distinct.append([])
++        self.n_experts = max(self.n_experts, n_experts)
++
++    def record(self, layer: Any, topk_ids: torch.Tensor) -> None:
++        """Zero this layer's row and add one per assignment. Capture-safe."""
++        slot = self.slots.get(layer)
++        if slot is None or self.n_experts <= 0:
++            return
++        if self.counts is None:
++            if capture_active():
++                logger.warning_once(
++                    "MoE union probe: first call landed inside a CUDA graph capture, "
++                    "counting starts with the next eager forward."
++                )
++                return
++            self._allocate(topk_ids.device)
++        assert self.counts is not None
++        if slot >= self.counts.shape[0]:
++            logger.warning_once(
++                "MoE union probe: layer %s has no counter row, it is not measured.",
++                self.layer_names[slot],
++            )
++            return
++        self.topk = topk_ids.shape[-1]
++        row = self.counts[slot]
++        row.zero_()
++        if topk_ids.numel() == 0 or self.topk <= 0:
++            return
++        flat = torch.clamp(topk_ids.reshape(-1), 0, self.n_experts - 1)
++        if flat.dtype not in (torch.int32, torch.int64):
++            flat = flat.long()
++        row.index_add_(0, flat, torch.ones_like(flat, dtype=COUNTER_DTYPE))
++
++    def on_step(self, rows: int | None = None) -> None:
++        """One engine step has been submitted on this rank."""
++        self.step += 1
++        if self.counts is None or capture_active():
++            return
++        self._fold_ready()
++        if self.step % DRAIN_EVERY:
++            return
++        self._drain(rows)
++
++    def _allocate(self, device: torch.device) -> None:
++        shape = (len(self.layer_names), self.n_experts)
++        self.counts = torch.zeros(shape, dtype=COUNTER_DTYPE, device=device)
++        pinned = device.type != "cpu" and current_platform.is_pin_memory_available()
++        if device.type != "cpu" and not pinned:
++            logger.warning_once(
++                "MoE union probe: pinned host memory is unavailable, so the drain "
++                "copy blocks the step."
++            )
++        self.ring = [
++            torch.zeros(shape, dtype=COUNTER_DTYPE).pin_memory()
++            if pinned
++            else torch.zeros(shape, dtype=COUNTER_DTYPE)
++            for _ in range(RING_DEPTH)
++        ]
++        self.events = [
++            torch.Event() if device.type != "cpu" else None for _ in range(RING_DEPTH)
++        ]
++
++    def _drain(self, rows: int | None) -> None:
++        slot = next((i for i in range(RING_DEPTH) if i not in self.in_flight), None)
++        if slot is None:
++            self.dropped += 1
++            return
++        assert self.counts is not None
++        self.ring[slot].copy_(self.counts, non_blocking=True)
++        if self.events[slot] is not None:
++            self.events[slot].record()
++        self.in_flight[slot] = (self.step, -1 if rows is None else rows)
++        self.drains += 1
++
++    def _fold_ready(self) -> None:
++        for slot, (step, rows) in list(self.in_flight.items()):
++            event = self.events[slot]
++            if event is not None and not event.query():
++                continue
++            del self.in_flight[slot]
++            self._fold(slot, step, None if rows < 0 else rows)
++
++    def _fold(self, slot: int, step: int, rows: int | None) -> None:
++        sample = self.ring[slot]
++        assignments = sample.sum(dim=1).tolist()
++        matched, seen = accept_rule(assignments, self.topk, rows)
++        if not matched:
++            self.rejected += 1
++            return
++        distinct = sample.ne(0).sum(dim=1).tolist()
++        for index in matched:
++            kept = self.distinct[index]
++            if len(kept) < COUNTS_KEPT:
++                kept.append(distinct[index])
++        self.accepted += 1
++        self.rows_seen.append(seen)
++        self.matrix = sample.tolist()
++        picked = [distinct[index] for index in matched]
++        self._log(step, seen, picked, matched, _encode(sample[matched[0]]))
++        if self.accepted % DUMP_EVERY == 0:
++            self.dump(f"accepted={self.accepted}")
++
++    def _log(
++        self,
++        step: int,
++        rows: int,
++        distinct: Sequence[int],
++        matched: list[int],
++        blob: str,
++    ) -> None:
++        total = sum(distinct)
++        logger.info(
++            "MOE-UNION rank=%d step=%d rows=%d topk=%d accepted=1 distinct_total=%d "
++            "per_layer=%d,%d,%.1f layers=%d/%d rejected=%d dropped=%d b64_layer=%d "
++            "counts_b64=%s",
++            self.rank,
++            step,
++            rows,
++            self.topk,
++            total,
++            min(distinct),
++            max(distinct),
++            total / len(distinct),
++            len(matched),
++            len(self.layer_names),
++            self.rejected,
++            self.dropped,
++            matched[0],
++            blob,
++        )
++
++    def summary(self) -> dict[str, Any]:
++        payload: dict[str, Any] = {
++            "probe": "VLLM_MOE_UNION_PROBE",
++            "rank": self.rank,
++            "n_experts": self.n_experts,
++            "topk": self.topk,
++            "local_layers": len(self.layer_names),
++            "layers": [
++                {
++                    "local": index,
++                    "global": layer_id,
++                    "name": name,
++                    "samples": _stats(kept),
++                }
++                for index, (name, layer_id, kept) in enumerate(
++                    zip(self.layer_names, self.layer_ids, self.distinct)
++                )
++            ],
++            "distinct_counts": {str(i): kept for i, kept in enumerate(self.distinct)},
++            "matrix_last": self.matrix,
++            "steps": self.step,
++            "drains": self.drains,
++            "accepted": self.accepted,
++            "rejected": self.rejected,
++            "dropped": self.dropped,
++            "rows_seen": _stats(self.rows_seen),
++        }
++        return payload
++
++    def dump(self, reason: str) -> None:
++        path = DUMP_PATH.format(rank=self.rank)
++        try:
++            tmp = f"{path}.tmp"
++            with open(tmp, "w") as handle:
++                json.dump(self.summary(), handle, separators=(",", ":"))
++            os.replace(tmp, path)
++        except (OSError, TypeError, ValueError) as error:
++            logger.warning_once("MoE union probe: %s dump failed: %s", path, str(error))
++            return
++        logger.info(
++            "MOE-UNION-DUMP rank=%d path=%s reason=%s accepted=%d rejected=%d "
++            "dropped=%d",
++            self.rank,
++            path,
++            reason,
++            self.accepted,
++            self.rejected,
++            self.dropped,
++        )
++
++    def arm(self) -> None:
++        """Install the exit and SIGUSR1 dumps. Call from the worker's main thread."""
++        if self.armed:
++            return
++        self.armed = True
++        atexit.register(self._at_exit)
++        if signal.getsignal(signal.SIGUSR1) is signal.SIG_DFL:
++            try:
++                signal.signal(signal.SIGUSR1, self._on_signal)
++                self.sigusr1 = True
++            except (ValueError, OSError, RuntimeError):
++                # Only the main thread may take a signal; the exit dump still runs.
++                self.sigusr1 = False
++        logger.info(
++            "MOE-UNION rank=%d sigusr1=%s", self.rank, "armed" if self.sigusr1 else "-"
++        )
++
++    def _on_signal(self, signum: int, frame: Any) -> None:
++        self.dump(f"signal={signum}")
++
++    def _at_exit(self) -> None:
++        self.dump("exit")
++
++
++def _encode(row: torch.Tensor) -> str:
++    """One layer's count vector, compressed to stay inside one log line."""
++    blob = base64.b64encode(zlib.compress(row.numpy().tobytes(), 6)).decode()
++    return blob if len(blob) <= MAX_B64_CHARS else "-"
++
++
++def _stats(values: Sequence[int]) -> dict[str, Any]:
++    if not values:
++        return {"samples": 0}
++    ordered = sorted(values)
++    n = len(ordered)
++    return {
++        "samples": n,
++        "min": ordered[0],
++        "max": ordered[-1],
++        "mean": round(sum(ordered) / n, 2),
++        "p50": ordered[n // 2],
++        "p90": ordered[min(n - 1, (9 * n) // 10)],
++    }
++
++
++_probe: MoeUnionProbe | None = None
++
++
++def get_probe() -> MoeUnionProbe:
++    global _probe
++    if _probe is None:
++        _probe = MoeUnionProbe()
++        _probe.arm()
++    return _probe
++
++
++def has_probe() -> bool:
++    return _probe is not None
++
++
++def reset_probe() -> None:
++    global _probe
++    _probe = None
++
++
++def register_layer(layer: Any) -> None:
++    if not ENABLED:
++        return
++    get_probe().register_layer(layer)
++
++
++def record(layer: Any, topk_ids: torch.Tensor) -> None:
++    probe = _probe if ENABLED else None
++    if probe is None:
++        return
++    try:
++        probe.record(layer, topk_ids)
++    except (RuntimeError, ValueError, IndexError) as error:
++        logger.warning_once("MoE union probe: dropped a record: %s", str(error))
++
++
++def on_step(rows: int | None = None) -> None:
++    probe = _probe if ENABLED else None
++    if probe is None:
++        return
++    try:
++        probe.on_step(rows)
++    except (RuntimeError, ValueError, IndexError) as error:
++        logger.warning_once("MoE union probe: dropped a drain: %s", str(error))
+diff --git a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+index 24f0e8ac5a..7743489d38 100644
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -21,6 +21,7 @@ from vllm.forward_context import (
+     is_forward_context_available,
+ )
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.fused_moe import moe_union_probe
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm.model_executor.layers.fused_moe.config import (
+     FusedMoEConfig,
+@@ -312,6 +313,9 @@ class MoERunner(MoERunnerInterface):
+         # For smuggling this layer into the fused moe custom op
+         register_layer_for_moe_forward_op(get_current_vllm_config(), self)
+ 
++        if moe_union_probe.ENABLED:
++            moe_union_probe.register_layer(self)
++
+     def load_weights(
+         self, weights: Iterable[tuple[str, torch.Tensor]]
+     ) -> Iterable[str]:
+@@ -687,6 +691,8 @@ class MoERunner(MoERunnerInterface):
+                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                 input_ids=input_ids,
+             )
++            if moe_union_probe.ENABLED:
++                moe_union_probe.record(self, topk_ids)
+ 
+             fused_out = self.routed_experts.forward_modular(
+                 x=hidden_states,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index ec387b9054..008edae19d 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -53,6 +53,7 @@ from vllm.distributed.parallel_state import (
+ )
+ from vllm.forward_context import BatchDescriptor, set_forward_context
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.fused_moe import moe_union_probe
+ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+     initialize_mamba_ssu_backend,
+@@ -2216,6 +2217,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+         self.kv_connector.finish_forward()
+ 
++        if moe_union_probe.ENABLED and not dummy_run:
++            moe_union_probe.on_step(input_batch.num_tokens_after_padding)
++
+         if self.is_last_pp_rank:
+             if self.use_aux_hidden_state_outputs:
+                 if self.pp_handler is not None:
+-- 
+2.55.0
+

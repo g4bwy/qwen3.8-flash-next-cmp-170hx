@@ -1,7 +1,7 @@
 # 0002: n7 diagnostic spec (THEORY.md gap #2)
 
-Status: DESIGN ONLY. Nothing in this file has been run. No GPU work, no container write, no
-endpoint load.
+Status: the design below, plus section 9 for the probe as built. The run has not happened:
+no GPU work, no container write, no endpoint load.
 Target: resolve the n7 paradox in `benchmark/THEORY.md` §4 and §10 gap 2 on the qwen38-fn stack
 (dev95, `10.0.3.245:8000`, PP=4, MTP-4, YaRN 4.0, 9728 chunk, int8 hop ON, block pin ON).
 Method: `inference-optimisation` skill, `references/methodology.md` (interleaved controls, judge
@@ -351,3 +351,58 @@ work. The second renames the step annotation to `execute_<tokens>_context_...` a
 | tools | `benchmark/phase_probe.py`, `benchmark/phase_report.py`, toolsmith `vllm-cell-gate`, `benchmark/bench.py` |
 | code paths that decide the models | `vllm/config/vllm.py:631-661`, `vllm/config/scheduler.py:275-287`, `vllm/v1/engine/core.py:229-241`, `vllm/config/vllm.py:1322-1327`, `vllm/v1/metrics/loggers.py:901-909`, `vllm/v1/worker/gpu_worker.py:1440-1513`, `vllm/model_executor/layers/fused_moe/router/fused_moe_router.py:72` |
 | prior art to reuse, not to re-run | `experiments/0015-moe-fanout-probe.patch` (capture guard, sampling discipline, boot-proof line), `patchset-expert-stats` (`expert-stats-port` note: pinned ring, non-blocking D2H, never a data-dependent shape in a step) |
+
+## 9. PROBE IMPL (as built 2026-12-03, still unrun)
+
+Branch `n7-diag` tip `eb63822b560cc1d155647f384385e6547d0b1a7d`, tree
+`87caab268a98b35ab98b7bfc6f0362d674195dd2` on base `bb199515da`. Patch
+`experiments/0003-moe-union-probe.patch`, applied with `git am --keep-non-patch`.
+
+- Gate `VLLM_MOE_UNION_PROBE=1`, default 0: no probe object, no buffer, no op. Module
+  `vllm/model_executor/layers/fused_moe/moe_union_probe.py`; hooks in
+  `runner/moe_runner.py` (count at the call that hands `topk_ids` to the experts, which is
+  where the layer identity lives, rather than in `select_experts`) and in
+  `v1/worker/gpu/model_runner.py` (drain after the forward, real steps only).
+- Counter is int32 `[local_layers, 512]`, not int16: CUDA has no guaranteed int16 atomic
+  add, and 24 KB per drain costs nothing. Inside the capture region, per layer: zero row,
+  clamp ids into range (a padding row carries -1 and a negative index faults the device),
+  one index add. No bincount, no `.item()`, no sync, static shapes.
+- Cadence: one non-blocking D2H every 32 steps into a 2-deep pinned ring, folded once its
+  copy event completes. A layer keeps its counts only when they equal `rows x topk`, with
+  `rows` the padded row count this rank fed the model, so CUDA-graph padding is accounted
+  for and the drafter's own MoE layer on the last rank drops out. A drain matching no
+  layer is rejected. That is the mid-step filter, per layer rather than per sample.
+- Sink, one line per accepted drain:
+
+  ```
+  MOE-UNION rank=<r> step=<n> rows=<N> topk=<k> accepted=1 distinct_total=<sum over
+  layers> per_layer=<min,max,mean> layers=<ok>/<local> rejected=<n> dropped=<n>
+  b64_layer=<local slot of the vector below> counts_b64=<...>
+  ```
+
+  `counts_b64` is that one layer's 512 counts, zlib plus base64, 184 to 440 chars. The
+  whole matrix, the per-layer distinct counts and the accept and reject totals go to
+  `/tmp/moe-union-rank<r>.json` at exit, on SIGUSR1, and every 64 accepted drains, which
+  is about every 75 s of n7 decode. Boot proof lines: `n7 union probe ACTIVE` and
+  `MOE-UNION rank=<r> sigusr1=armed|-`, since only the main thread may take a signal.
+- Candidate boot. The variable has to reach the engine process, so put it on the launcher
+  line or in the environment of the user unit that runs it; the workers inherit it.
+
+  ```
+  VLLM_MOE_UNION_PROBE=1 PROF=1 PROF_DIR=/home/vllm/stacks/qwen38-fn/logs/prof \
+    ./serve-4x-1m.sh --profiler-config '{"profiler":"torch","torch_profiler_dir":"/home/vllm/stacks/qwen38-fn/logs/prof","torch_profiler_with_stack":false,"ignore_frontend":true,"max_iterations":60}'
+  ```
+
+  `PROF=1` (`serve-4x-1m.sh:105-111`) only does two things: export
+  `VLLM_CUSTOM_SCOPES_FOR_PROFILING=1`, which is what puts the per-step `execute_<tokens>`
+  spans in the trace, and append a `--profiler-config` with `max_iterations: 150`. Nothing
+  is profiled until `POST /start_profile`, which then self-closes after that many engine
+  steps. To get the 60-step window this spec budgets, pass the whole JSON last as above:
+  `PROF_ARGS` expands before `"$@"`, and the later `--profiler-config` replaces the dict
+  (the line 187 warning about dotted `-cc.field` flags is the same precedence rule, so
+  never mix the two forms).
+- CPU only so far. 11 probe tests pass, and `tests/models/qwen4_exp`,
+  `tests/model_executor/layers`, `tests/test_config.py` and
+  `tests/v1/core/test_kv_cache_config_builder.py` match `bb199515da` name for name: 0
+  status flips, identical 150 failed and 431 skipped, plus the 11 new passes. The capture
+  behaviour is argued from the ops, not measured.
