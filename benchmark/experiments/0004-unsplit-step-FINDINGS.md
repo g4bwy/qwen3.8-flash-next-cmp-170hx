@@ -1,7 +1,8 @@
 # 0004: un-split step FINDINGS
 
-Spec: `0004-unsplit-step-SPEC.md`. Runner: `0004-arm-e.sh` (box-resident, OPS-AGENT
-THE RULE 5). Trace reader: `0004-noop-anatomy.py`.
+Spec: `0004-unsplit-step-SPEC.md`. Runners: `0004-arm-e.sh` (session 1) and
+`0004-session2.sh` (session 2), both box-resident (OPS-AGENT THE RULE 5). Trace reader:
+`0004-noop-anatomy.py`; census and U reads via `vllm-pp-trace-analyze`.
 
 ## Session 1 (2026-12-03): R1 offline anatomy + arm E on the box
 
@@ -384,3 +385,250 @@ Local, `logs/smoke-container/`: `arm-e/` (all of the box campaign directory) and
 Not collected: traces from the E boot, because arm E forbids the profiler, so the
 n7 census for boot 14:25:12 comes from the probe drains only. The `arm-e.tgz`
 on the box is the same content as the local directory.
+
+## Session 2 (2026-12-03): call counter validated, arm E' attribution, arm A depth 3
+
+Runner: `0004-session2.sh` (box-resident, OPS-AGENT THE RULE 5). Campaign 15:38:19 to
+16:40:05 UTC, 3706 s, exit 0, production restored. Five boots, one n7 timing draw each,
+`--ctx 1000000 --fills 67 --concurrency 7 --decode 4096`, plus `accept_window.py`
+after every cell.
+
+### 0. Arm trees and provenance
+
+Both lab trees are one commit, `[Core][Metrics] Count dispatched engine steps that carry
+no tokens`: 27 added lines over `vllm/v1/core/sched/scheduler.py` (12, of which 6 are the
+idle-step gate it restructures), `vllm/v1/metrics/stats.py` (3) and
+`vllm/v1/metrics/loggers.py` (12), with 60 lines of test in
+`tests/v1/core/test_async_scheduler.py`. It counts an empty step where `schedule()` either
+parks it (idle-step gate) or hands it to the workers, and publishes the delta as
+`vllm:zero_token_steps_total` on the same `EngineCoreOutputs` ride as the preemption
+counter. Counting is unconditional; there is no env gate and no per-call log line.
+
+| tree | commit | tree hash | base | used by |
+|---|---|---|---|---|
+| `unsplit-lab` | `55caef5ca1239c1db87d42cf2cf589ac7f2900f1` | `2245512fb58d04b6872d1a8eddb1ae04ddd5a1e4` | `bb199515da` | B3, arm A |
+| `unsplit-probe-lab` | `b879aacebe4cd4ecf01aedbef1db2bea0ba25e1b` | `ecd55ff7ce12fa68ca5631d66055952a325d708f` | `eb63822b56` (probe) | B4, arm E' |
+
+CPU checks before the box: both new tests pass on each tree, the whole
+`tests/v1/core/test_async_scheduler.py` suite is 52 passed on the stacked tree, ruff check
+and format clean, and `tests/v1/metrics/test_engine_logger_apis.py` fails its 3 tests
+identically on `bb199515da` (pre-existing, unrelated). Bundles
+`/tmp/0004-unsplit-lab.bundle` and `/tmp/0004-unsplit-probe-lab.bundle` were fetched into
+the served repo as branches `unsplit-lab` and `unsplit-probe-lab`; those two refs are still
+in `~/stacks/qwen38-fn/vllm` after the session.
+
+| boot | role | tree | unit env | launcher | probe | CUPTI | pool tokens | deploy s |
+|---|---|---|---|---|---:|---:|---:|---:|
+| B1 | control | `bb199515da` | - | shipped | no | no | 5,340,298 | 188 |
+| B2 | control | `bb199515da` | - | shipped | no | no | 5,340,298 | 193 |
+| B3 | arm A | `55caef5ca1` | - | `--async-scheduling-depth 3` | no | no | 5,340,298 | 188 |
+| B4 | arm E' | `b879aacebe` | `VLLM_MOE_UNION_PROBE=1 PROF=1 PROF_DIR=...` | shipped | yes | one window | 5,337,313 | 188 |
+| restore | shipped | `bb199515da` | - | shipped | no | no | 5,340,298 | 188 |
+| B5 | control | `bb199515da` | - | shipped | no | no | 5,340,298 | 189 |
+
+Every boot read `max_num_batched_tokens': 9728`, `Setting attention block size to 3232`,
+`kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)`,
+`speculative_config=SpeculativeConfig(method='mtp'`, `error_lines=0`, `health_http=200`,
+banner `v0.35.0rc1.dev95+gbb199515d`. Per-boot gates: `zero_token_metric_lines` was 1 on
+B3 and B4 and 0 on the three shipped boots, `depth_seen=3` only on B3 (also in MainPID
+argv), `probe_active_lines=1` and `profile_route_lines=1` only on B4. The restore and B5
+boots read probe lines 0, counter lines 0, profile route 0, launcher line clean, drop-in
+directory gone.
+
+### 1. Session validity (the B1/B2 gate, run first)
+
+Valid. Three shipped controls on three boots:
+
+| column | B1 | B2 | B5 | spread |
+|---|---:|---:|---:|---:|
+| win avg tok/s/req | 62.0 | 61.9 | 62.2 | 0.48% |
+| sust agg tok/s | 871 | 871 | 874 | 0.34% |
+| in tok/s | 13,322 | 13,294 | 13,347 | 0.40% |
+| TTFT mean s | 264.0 | 264.7 | 263.5 | 0.45% |
+| plateau gen tok/s | 814.5 | 814.8 | 819.4 | 0.60% |
+| plateau cycle ms | 42.99 | 42.96 | 42.73 | 0.61% |
+
+Pair drift as the script scores it: win avg 0.16%, in-rate 0.21%. The script printed
+in_drift 0.00% because its awk read `13,322` as a string; the separator bug is fixed in
+`0004-session2.sh` and covered by the `--cellstub` rows. The verdict does not change.
+
+`--decode 4096` also restored the two content gates that failed at dec 1024: `match` is 100
+and `acc len` 4.96 to 4.97 on all five cells, and `accept_window` MEAN reads 4.978, 4.998,
+4.996, (B4 failed), 5.000, at the top of the 4.995 to 5.000 band of record. bg 0 and
+preempt 0 on all ten cell snapshots. Session 1's estimator complaint is closed: this shape
+carries a timing arm.
+
+### 2. Rows
+
+`plateau` is the mean of the 6 samples in the all-decode window (generation rate above
+500 tok/s, prompt counter flat, 7 requests running, 5 s apart). Cycle ms = 2 forwards per
+cycle at the plateau forward rate. Tok/cycle = plateau gen x cycle ms.
+
+| boot | mode | wall s | in tok/s | TTFT s | win avg | sust agg | acc len | acc win | accept_window | match | preempt | dzero | dforwards | plateau gen | fwd/s | noop/s | noop share | cycle ms | tok/cycle |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| B1 | control | 346.9 | 13,322 | 264.0 | 62.0 | 871 | 4.96 | 4.99 | 4.978 | 100 | 0 | 0 | 1759 | 814.5 | 46.53 | metric absent | absent | 42.99 | 35.0 |
+| B2 | control | 347.7 | 13,294 | 264.7 | 61.9 | 871 | 4.97 | 4.99 | 4.998 | 100 | 0 | 0 | 1762 | 814.8 | 46.56 | absent | absent | 42.96 | 35.0 |
+| B3 | arm A d3 | 337.5 | 13,694 | 261.8 | 64.1 | 824 | 4.96 | 4.99 | 4.996 | 100 | 0 | 1655 | 1719 | 774.0 | 44.23 | 44.23 | 0.500 | 45.22 | 35.0 |
+| B4 | arm E' | 352.5 | 13,109 | 265.2 | 57.3 | 860 | 4.97 | 4.99 | failed | 100 | 0 | 1657 | 1757 | 813.0 | 46.47 | 46.47 | 0.500 | 43.04 | 35.0 |
+| B5 | control | 346.2 | 13,347 | 263.5 | 62.2 | 874 | 4.96 | 4.99 | 5.000 | 100 | 0 | 0 | 1762 | 819.4 | 46.81 | absent | absent | 42.73 | 35.0 |
+
+Control median for the two arms: win avg 61.95, sust 871, plateau gen 814.8, cycle 42.96 ms.
+
+### 3. The counter, and R2 closed
+
+The no-op call exists with no profiler anywhere on the box. Both counter boots report
+exactly one zero-token dispatch per token-bearing dispatch at the decode plateau
+(noop share 0.500), which is the 4-calls-per-cycle, 2-empty structure of SPEC 1.3 and 1.4.
+The same boot read 0.503 by CUPTI (83 no-op calls, 42 + 40 real calls over 9 cycles), so
+the two instruments agree to 0.6%.
+
+Three more reads pin it:
+
+1. Emitted tokens per cycle is 35.0 on all five boots (7 streams x 5 rows, MTP-4). Every
+   rate difference in this session is a cycle-wall difference, not a content difference.
+2. The counter's cycle wall on B4 is 43.04 ms, inside the control band 42.73 to 42.99,
+   while the CUPTI window on that same boot says 46.72 ms.
+3. Whole-cell shares (0.491 B3, 0.485 B4) sit below the plateau 0.500 because prefill fills
+   most of the cell and every prefill call carries tokens.
+
+Limitation to carry: the metric only exists on a counter tree, so a shipped control boot
+still sees one class of call. Arms that are judged on the census must be counter trees.
+The forward rate is the cross-boot column (46.53, 46.56, 44.23, 46.47, 46.81 per second).
+
+### 4. Arm E': the -5.5% is the profiler
+
+| read | B4 (probe + window) | control median | delta |
+|---|---:|---:|---:|
+| plateau gen tok/s | 813.0 | 814.8 | -0.22% |
+| plateau fwd/s | 46.47 | 46.55 | -0.17% |
+| cycle ms (counter) | 43.04 | 42.98 | +0.14% |
+| phi (CUPTI, cards) | 1.869 | 1.867 (0002) | +0.11% |
+| pool tokens | 5,337,313 | 5,340,298 | -0.056% |
+| boot s | 188 | 188 | 0 |
+| win avg (cell) | 57.3 | 61.95 | -7.51% |
+| wall s (cell) | 352.5 | 347.3 | +1.50% |
+
+The probe is free where the pipeline is decoding: plateau rate, forward rate, cycle wall,
+phi, pool and boot time all sit inside the control spread. The one column that moves is
+the cell window, and that window contains the CUPTI capture and its export
+(`/start_profile` at t=315 s, 45 iterations, four traces flushed within 15 s). Read
+together with session 1 (probe without profiler, four stable columns inside 3%) the -5.5%
+of 0002 b2 is attributed to the torch profiler. FINDINGS Q3 is closed, and the SPEC arm E
+acceptance band is met on the plateau columns.
+
+Two numbers price the profiler directly: inside the window it reports 46.72 ms per cycle
+against 43.04 ms measured on the same boot without it, +8.6%; and its export stall sits in
+the cell, worth about 7 points of win avg.
+
+Design error to avoid: arm E' put the one CUPTI window on the same boot as its timing draw,
+so B4's cell columns are probe plus profiler. A census boot should carry the window and no
+timing claim, and the timing evidence should come from the plateau columns or from a
+counter-only boot.
+
+Census of the B4 window, `vllm-pp-trace-analyze trace`, 420.5 ms, 9 cycles, layers
+13/12/12/11, dense 7.484 GB, head 2.184 GB on rank 3:
+
+| class | calls | calls/cycle/rank | host ms/call | busy ms/cycle |
+|---|---:|---:|---:|---:|
+| `generation_0(0)` | 83 | 2.31 | 0.07 | 22.18 |
+| `generation_5(25)` | 42 | 1.17 | 4.89 | 55.04 |
+| `generation_2(10)` | 40 | 1.11 | 4.89 | 8.72 |
+
+`0 10 0 25` reproduced at dec 4096 on a fresh boot: 5 streams in one phase class, 2 in the
+class two steps later, two empty classes. phi 1.869, skew 1.270, g mean 796 GB/s and pooled
+799 (0002 read 855 on the same shape, a 7% day-to-day move with no arm involved, so read g
+as a band).
+
+The probe census on the same boot: 284 accepted drains, 0 rejected, 0 dropped, 71 lines per
+rank. U per layer: rows=10 mean 62.81 (p50 60.8, p90 72.7, locality ratio 0.69 against
+random 91.7), rows=5 mean 40.71, and no rows=25 or rows=35 drain at all. That is 0002 open
+Q2 and session 1 2.3 again, now with a mechanism: the drain period is 32 token-bearing
+forwards, 16 cycles at 2 forwards per cycle, an exact multiple of the class period, so the
+drain samples one class forever. U(25) stays unmeasured until the drain period is odd.
+
+### 5. Arm A: depth 3 does not move the phases
+
+The flag reached the engine: `depth_seen=3` in the boot's non-default args,
+`argv_depth=[--async-scheduling-depth 3 ]` on MainPID, pool and group-sizes lines
+byte-identical to shipped. R3 is only half closed: the confirming line `Batch queue is
+enabled with size 6` is DEBUG-only (`vllm/v1/engine/core.py:238`) and no DEBUG boot was
+run, so the queue size is inferred from the accepted field, not read.
+
+Census gate first, per SPEC 3: unchanged. no-op share 0.500 against 0.500 on the probe boot
+and 0.503 by CUPTI, 35.0 emitted tokens per cycle, and the same two-real-plus-two-empty
+structure as depth 2. The batch queue went 5 to 6 and the phase classes did not move. SPEC
+1.2 and 1.5 stand, and by the SPEC 4 decision tree the branch is "census unchanged
+(expected) -> phase latch confirmed -> C stays on the plan".
+
+Timing: the two pre-registered columns disagree, and they disagree by which half of the
+cell they measure.
+
+| column | B3 vs control median | reading |
+|---|---:|---|
+| win avg | +3.47% | clears the +3% floor |
+| in tok/s | +2.90% | prefill got faster |
+| wall s | -2.82% | cell finished sooner |
+| TTFT mean | -0.79% | prefill queue less blocked |
+| sust agg | -5.40% | the arm A column, failed |
+| plateau gen | -5.01% | decode got slower |
+| cycle ms | +5.21% | 45.22 against 42.96 |
+
+Depth 3 overlaps more host work, so the prefill-dominated half of the cell gains about 3%
+and the cadence-gated decode plateau loses about 5%. Acceptance is untouched (4.96 cell,
+4.996 accept_window, match 100, preempt 0), which closes R4: placeholder accounting at
+depth 3 is correct. Verdict: FAIL of the arm A gate as written, no candidate, and the
+result is worth keeping as a lever, because a n7 workload is plateau-dominated and a
+prefill-dominated one might want depth 3.
+
+### 6. Measurement failures of this session
+
+1. `accept_window` on B4: all three trials reported "sampling raced the stream (snap
+   missing)". Same failure class as 2026-11-27, and the CUPTI export stall is the new
+   trigger, since the tool's closing counter poll waits for the draft counter to advance.
+   Acceptance on that boot comes from the cell (4.97) and from bench's own acc win column
+   (4.99 on all five cells).
+2. `profiler_config_present` and `profiler_env_lines` in `boot_check` read 0 even on the
+   armed boot: the boot log does not print the profiler dict in the form grepped, and
+   `VLLM_CUSTOM_SCOPES_FOR_PROFILING` is exported, never logged. `profile_route_lines=1`
+   plus four flushed traces is the working proof.
+3. `pair_check` in-rate parse (fixed after the run, see section 1).
+4. The n7 fill is not one long plateau: with `--fills 67` the 5 s sampler sees about 6
+   all-decode samples per cell, so plateau reads must come from the CSV rows that pass the
+   prompt-flat and running-7 filter, not from a mean over the cell.
+
+### 7. Next session
+
+Arm C, the cadence unifier, is the plan (SPEC 2 arm C, night 4 promoted to night 3). Three
+things this session gives it:
+
+1. Its census gate (`0 0 0 35`) is now readable from `vllm:zero_token_steps_total` on the
+   same boot as its timing draw, with no profiler and no second instrument. Expect the
+   share to fall from 0.500 toward 0.250 if all 7 streams join one class.
+2. Its timing must be read on cycle wall and plateau rate at dec 4096, not on `sust agg`
+   alone. Session 2 showed those two columns can move in opposite directions by 9 points.
+3. Arm B's C7 leg asked the census question that depth 3 just answered, so B moves behind C
+   and keeps only its C11 concurrency purpose.
+
+Also carry: make the probe drain period odd (31 or 33 forwards) on the next census boot, or
+U(25) stays unmeasured and arm C's byte model keeps using the SPEC 1.6 estimate; put the
+CUPTI window on a boot that carries no timing claim; keep one control per boot; keep
+`accept_window` after the cell; note that g drifted 855 to 796 GB/s between 0002 and this
+session, so the closure check `|g*phi*w / B_model - 1| <= 10%` needs a same-night g.
+
+### 8. Artifacts
+
+Box, `/home/vllm/stacks/qwen38-fn/`: `logs/session2/` (`STATUS.log` to `DONE` and
+`EXIT 0`, `pre.txt`, `fetch.log`, `deploy-{B1..B5,restore}.log`, `boot-{B1..B5,restore}.txt`,
+`n7-{167310..167314}.log`, `cell-*.json`, `pool-*.csv` with the 5 s counters including
+zero_steps, `rows.tsv`, `accwin-{B1..B5}.log`, `arm-B4.json`, `drains-167313.log`,
+`traces-new-B4.txt`, `traces/` (4 rank traces, 7.0 MB), `run-server.sh.orig`,
+`session2.tgz`), plus `logs/session2-driver.log` with `.pid` and `.rc`. Script:
+`benchmark-run/0004-session2.sh`, modes `--selftest` and `--cellstub` (both run clean;
+the cellstub exercises cell, watch, arming, flush, counter math, row parse and the pair
+gate with no endpoint contact).
+
+Local, `logs/smoke-container/session2/`: the whole box directory plus `b4-trace.json`
+(analyzer machine output) and `probe-dumps/` (four probe exit dumps and the drain log).
+Experiment branches `unsplit-lab` and `unsplit-probe-lab` remain in the served repo;
+production serves `bb199515da`, tree `c76a5004b934ce65f77c42d2b7506f3047f755ca`,
+`last_good` promoted 16:31:45Z, health 200, no drop-in, launcher line clean.
