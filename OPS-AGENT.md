@@ -1,0 +1,101 @@
+---
+name: qwen38-fn-ops
+description: >
+  Operate, restart, deploy, roll back, and benchmark the qwen38-fn vLLM stack on
+  its container without breaking production or killing yourself. Use for ANY task
+  that touches the serving box (10.0.3.245): deploys, boot verification, rollback
+  drills, env changes, benchmark cells, diagnostics, or recovering from a dead
+  agent mid-operation.
+---
+
+# qwen38-fn stack operations
+
+Production: vLLM Qwen3.8-Flash-Next-FP8, 1M ctx, PP=4/TP=1/MTP-4 on 4x CMP 170HX
+(200 W cap), inside container `inference`, as user `vllm`, systemd **user** unit.
+
+## Access
+- `ssh -i ~/.ssh/id_ed25519 vllm@10.0.3.245` (key-only, no sudo). Non-login shells
+  lack PATH: use `bash -lc` or absolute paths. There is NO system python3 in the
+  container; the venv is `~/stacks/qwen38-fn/vllm/.venv`.
+- Stack root `~/stacks/qwen38-fn/`: `vllm/` (served tree, git), `patchset/` (docs +
+  `serve-4x-1m.sh`), `bin/qwen38-fn` (CLI, use absolute path), `bin/run-server.sh`
+  (launcher), `env` (MODEL, GUARD_MIN_MIB=45000), `state/last_good`,
+  `logs/current.log` (APPEND - always scope reads after the LAST `version` banner),
+  `logs/failed-*.log` (quarantined bad boots).
+- Endpoint: http://10.0.3.245:8000 (health `/health`). The model that runs YOUR
+  reasoning is served here (see THE RULE).
+
+## CLI (the only service interface)
+`qwen38-fn status | start | stop | logs | log N | deploy <ref-or-sha> [--wheel <BASE-SHA>] [--timeout <s>] [--no-git] | rollback`
+- `deploy` owns the whole sequence: checkout -> (optional precompiled wheel install;
+  `--wheel` takes the base COMMIT SHA, not a URL) -> stop -> wait GPU release ->
+  `reset-failed` -> start -> health poll -> promote `last_good`, or auto-rollback to
+  `last_good`. Boot is 180-300 s; use `--timeout 900`.
+- **Promotion trap**: any healthy deploy OVERWRITES `last_good`. To return to a
+  previous state, `deploy <old-sha>` - never `rollback` (that re-deploys whatever is
+  `last_good` now). Capture `cat state/last_good` before campaigns.
+- Boot policy (owner decision 2026-12-03): the unit is DISABLED at container boot on
+  purpose. After a server reboot the stack stays DOWN until the owner starts it.
+  Never `systemctl --user enable`.
+- Launcher facts: `run-server.sh` appends `--max-num-batched-tokens 9728` (a missing
+  append cost -23% prefill and fooled us for hours once) and capability-gates
+  `SPEC=dflash` on tree contents. Env experiments go in a drop-in
+  `~/.config/systemd/user/qwen38-fn.service.d/<name>.conf` +
+  `systemctl --user daemon-reload`; REMOVE the drop-in + reload before any restore
+  deploy, or the restored boot carries experiment flags.
+
+## Boot verification after every restart
+Scope to after the last banner in `current.log`. Check: version banner matches the
+deployed tree (`devNNN+g<sha>`; note `_version.py` only updates on a WHEEL install -
+pure-python deploys keep the old banner, so trust the deploy log `HEAD/tree` lines
+for provenance); `max_num_batched_tokens': 9728`; `Setting attention block size to
+3232`; `kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)` (no colon after
+'sizes' on dev95+); `GPU KV cache size: 5,340,298` (±boot variance);
+`speculative_config` matches intent; ERROR count 0; `state/last_good` updated (or
+unchanged on rollback).
+
+## THE RULE (why agents die here)
+This endpoint serves the reasoning of every agent working on it. Consequences:
+1. Never stop the server outside `qwen38-fn`, and never from a session that must
+   continue afterwards: run state-changing operations via
+   `/home/gab/.local/share/toolsmith/tools/bin/ssh-detached-run` (fire + wait by
+   recorded pid, survives ssh death; `--adopt` resumes watching after a local
+   death; `--dry-run` goes DIRECTLY AFTER THE TOOL NAME, after `--` it belongs to
+   the child). An agent whose endpoint goes down mid-turn LOSES THE SESSION with no
+   cleanup: the failed campaign of 2026-12-03 ended how it did because the agent
+   pkilled `vllm serve` to "restart cleanly".
+2. Never `pgrep -f`/`pkill -f` with a pattern: the pattern matches your own command
+   line. Wait on recorded pids only (`kill -0`), or use ssh-detached-run.
+3. Cells measure this endpoint: single tenant (no parallel agents at all while a
+   cell runs - every agent turn is a chat request on the box), in-call idle gates
+   via `/home/gab/.local/share/toolsmith/tools/bin/vllm-cell-gate` (running==0 AND
+   waiting==0 held in-call; snapshots counters + bootmark; `BOOTMARK-SAME=no` means
+   the endpoint restarted under you: kill the battery), fresh salts (never reuse,
+   keep bases >100 above the 24 h max), bg must read 0 in every recorded cell.
+   `bench.py tel=` reports the machine running bench.py, not the DUT, when run
+   remotely - do not compare across setups. Chat traffic inside a fill mimics the
+   missing-9728 prefill signature (~10.2k/91s): contamination looks like
+   regression; suspect it first.
+4. Write every artifact to disk the moment it is produced; assume you may die before
+   the next step, and make each step resumable from files.
+
+## Failure playbook
+- Deploy failed -> auto-rollback fires: verify the rolled-back boot against the
+  checklist (it is proven), read `logs/failed-<stamp>-<sha8>.log` (quarantined),
+  classify the first traceback, report. Do not retry the same tree twice blind.
+- Agent died mid-op -> box state is on disk: `qwen38-fn status`, `state/last_good`,
+  deploy log, `ssh-detached-run --adopt --pidfile <log>.pid --log <log>`.
+- Unit stuck `failed` after manual fiddling -> `systemctl --user reset-failed` then
+  `start` (the start-limit was burned by failed boots; the CLI does this itself).
+- Weights perms: root-created model files at 600 surface as mid-load
+  FileNotFoundError - `chmod -R a+rX` anything new under `/opt/ai` (owner action) or
+  keep experiment weights in `~/models`.
+- Local `[python3] <defunct>` zombies under searx (pid 213 tree) are unrelated
+  plumbing noise; do not chase them for stack incidents.
+
+## Numbers of record (dev95 cert, docs e3637a8 era)
+Cold 988k: in-rate 13,441-13,725, TTFT 66.9-67.7 s, sust 205-211, tau >=4.6, match
+lottery band, preempts 0. n7: sust band 880-935 (2-draw median), in-rate 14.7-16.9k.
+Window >=4.90 (watch: dev95 reads 4.94). Pool 5,340,298. Power: 200 W hard contract
+(SwPowerCap + SM ~1215-1305 MHz under load is NORMAL; never chase clocks for prefill
+variance - it cost a whole evening chasing nothing once).
