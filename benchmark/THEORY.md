@@ -461,3 +461,33 @@ and near 36k only if the dense lane runs int8 with an autotuned algorithm. The d
 on this box (223 TFLOPS bf16, 446 TOPS int8, 1.49 TB/s) are unreachable in the compute dimension
 because the power cap holds the SMs at 1215 to 1305 MHz, and unreachable in FP8 because sm_80 has
 no FP8 tensor cores at all.
+
+## Amendment 2026-12-03 (n7 diagnostic)
+
+Measured on the qwen38-fn stack, campaign b2, candidate boot 12:03:24 UTC, tree `eb63822b5`
+(dev95 + the env-gated union probe), production restored to `bb199515da` afterwards. Tables above
+are untouched. Data and arithmetic: `experiments/0002-n7-diagnostic-FINDINGS.md`.
+
+1. Section 4's n7 row describes a step that does not happen. Under PP=4 with async scheduling the
+   scheduler enforces `pp_size` calls between two decodes of the same request
+   (`vllm/v1/core/sched/scheduler.py:635-640`), the 7 streams latch into two of the four slots, and
+   one 7-stream cycle runs 4 calls: a 25-row forward, a 10-row forward and two no-ops of 5.15 ms
+   host time. Cycle wall 42.98 ms, not the 37.19 ms back-solved from 913 tok/s.
+2. The random-union column is retired. Counted `U` per layer-step: 26 to 33 at 5 rows, 68.0 at 10
+   rows, about 79 at 25 rows (kernel bound; the 32-call drain cadence cannot see that class).
+   That is 0.75 x random at 10 rows and 0.41 x at 25 rows, and 147.3 per emitted 7-stream cycle,
+   against the 206.5 in the table and the 255.3 exact value.
+3. `phi` = 1.867 cards computing at n7 against 1.005 in a same-boot single-stream null, so the
+   section 3.1 sum-of-stages rule is a single-stream law and the four-card column is not dead.
+   In-situ dense read rate `g` = 855 GB/s per card (836 to 888 on the compute stages), which
+   answers flags 4 and 5: 1330 GB/s does not hold at n7 under the 200 W contract.
+4. Closure per cycle: measured `g . phi . w` = 68.6 GB against 66.9 GB from 2 x 9.668 shared plus
+   12.81 per-stream plus 0.23596 x 147.3, residual +2.5%. The section 0 form with one shared read
+   gives 57.2 GB and needs `U` = 195, which the count refutes. Gap 1 (int8 dense) gains weight at
+   n7 rather than losing it, because the fixed read is paid twice per emitted batch.
+5. Lever order at n7, replacing the section 10 gap-2 list: un-split the step (one 35-row forward
+   per cadence period saves 9.67 GB and about 5 ms of no-op per cycle, a quarter of the wall);
+   cheaper no-op calls; `--async-scheduling-depth` and `--max-num-seqs`, since the cycle is 4 calls
+   wide and duty per card is only 0.43 to 0.55; then the per-stream 12.81 GB. The 14 ms rank-0
+   host bubble at results.md:3669 is the cadence no-ops plus pipeline wait, not a submission stall,
+   so the per-step host sync is off the list.
