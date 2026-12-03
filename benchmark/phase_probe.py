@@ -49,13 +49,17 @@ def main():
     ap.add_argument("--decode", type=int, default=4096)
     ap.add_argument("--settle", type=float, default=3.0,
                     help="seconds of steady decode before the trigger")
+    ap.add_argument("--fills", default="100")
+    ap.add_argument("--concurrency", default="1")
+    ap.add_argument("--poll", type=float, default=1.0,
+                    help="seconds between /metrics reads")
     ap.add_argument("--json", default=None, help="bench dump path for the cell")
     a = ap.parse_args()
 
     bench_cmd = [
         sys.executable, str(HERE / "bench.py"),
         "--base-url", a.base_url, "--ctx", str(a.ctx),
-        "--fills", "100", "--concurrency", "1",
+        "--fills", a.fills, "--concurrency", a.concurrency,
         "--salt", str(a.salt), "--decode", str(a.decode),
         "--label", f"phase-probe salt {a.salt}",
     ]
@@ -75,7 +79,7 @@ def main():
     t0 = time.time()
     try:
         while proc.poll() is None and time.time() - t0 < 3600:
-            time.sleep(1.0)
+            time.sleep(a.poll)
             try:
                 cur = metrics(meturl)
             except Exception:  # noqa: BLE001
@@ -84,7 +88,7 @@ def main():
                 d_prompt = cur["vllm:prompt_tokens_total"] - prev["vllm:prompt_tokens_total"]
                 d_gen = cur["vllm:generation_tokens_total"] - prev["vllm:generation_tokens_total"]
                 decode_only = d_prompt == 0 and d_gen > 0
-                stable = stable + 1.0 if decode_only else 0.0
+                stable = stable + a.poll if decode_only else 0.0
                 if stable >= a.settle and not triggered:
                     triggered = True
                     print(f"[probe] steady decode after {time.time()-t0:.0f}s, "
