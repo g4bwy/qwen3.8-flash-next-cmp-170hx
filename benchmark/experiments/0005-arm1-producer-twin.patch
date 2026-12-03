@@ -1,0 +1,1984 @@
+From aa70cd9c3c596d461f3347edbae7e1a32fcff052 Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:27:12 +0100
+Subject: [PATCH 1/5] [Perf][Qwen4Exp] Gate the dense W8A8 tier T2 arm and
+ replay its claim line
+
+0005 SPEC 1.1/1.3: VLLM_QWEN4EXP_DENSE_W8A8_TWIN (default off) selects
+tier T2 for the dense int8 arm: the int8 activation is emitted by the
+kernel that already writes it, not by a quant pass inside the GEMM's
+apply. This commit adds the knob, the per-input producer-site table, and
+the boot claim line that reports how many of the patch-7 eligible set
+have a T2 producer. The eligibility guards are untouched: the certified
+39/36/36/33 + MTP 3 claim shape replays from the checkpoint's own shapes
+(tests replay SPEC 1.1b over synthetic rank trees).
+
+Recorded up front (SPEC 1.1b classes): the QSA o_proj has no producer
+that can emit a per-token-row int8 twin inside a kernel that already
+runs; those 12 target layers stay bf16 at T2, 3 of the MTP triple
+reduce to 2, and the claimable dense family is 5.286 GB of the 5.664 GB
+patch 7 models.
+---
+ tests/models/qwen4_exp/test_dense_w8a8.py  | 121 +++++++++++++++++++++
+ vllm/envs.py                               |   9 ++
+ vllm/models/qwen4_exp/nvidia/dense_w8a8.py |  48 ++++++++
+ 3 files changed, 178 insertions(+)
+
+diff --git a/tests/models/qwen4_exp/test_dense_w8a8.py b/tests/models/qwen4_exp/test_dense_w8a8.py
+index a58c294dce..6f4f639819 100644
+--- a/tests/models/qwen4_exp/test_dense_w8a8.py
++++ b/tests/models/qwen4_exp/test_dense_w8a8.py
+@@ -6,6 +6,7 @@ No GPU is needed: CUTLASS and the int8 activation quant are patched, and
+ the bf16 GEMM dispatch of the parent method is stood in for by a sentinel.
+ """
+ 
++import logging
+ from contextlib import ExitStack
+ from types import SimpleNamespace
+ from unittest.mock import patch
+@@ -396,3 +397,123 @@ def test_env_off_stamps_nothing_and_keeps_bf16(monkeypatch) -> None:
+     enable_qwen4exp_dense_w8a8(_holder(layer))
+     assert type(layer.quant_method) is UnquantizedLinearMethod
+     assert not hasattr(layer.quant_method, "_qwen4exp_dense_w8a8_min_m")
++
++
++def test_twin_env_is_declared_and_defaults_off() -> None:
++    assert envs.VLLM_QWEN4EXP_DENSE_W8A8_TWIN is False
++    assert Qwen4ExpDenseW8A8LinearMethod._qwen4exp_dense_w8a8_twin is False
++
++
++# --- 0005 SPEC 1.1b replay: patch 7's guards over the checkpoint's shapes ---
++
++# (linear, N x K) per checkpoint shape at PP=4, TP=1, from SPEC section 1.1b.
++_GDN_LINEARS = {
++    "linear_attn.in_proj_qkvz": (16384, 2560),
++    "linear_attn.in_proj_ba": (96, 2560),
++    "linear_attn.out_proj": (2560, 6144),
++}
++_QSA_LINEARS = {
++    "self_attn.qkv_proj": (13952, 2560),
++    "self_attn.o_proj": (2560, 6144),
++    "self_attn.index_qk_proj": (1024, 2560),
++}
++_MLP_LINEARS = {
++    "mlp.shared_expert.gate_up_proj": (1280, 2560),
++    "mlp.shared_expert.down_proj": (2560, 640),
++    "mlp.gate": (512, 2560),
++}
++
++
++def _fake_block(prefix: str, layers: int, qsa_layer_ids: set[int]) -> torch.nn.Module:
++    """A decoder-layer subtree with the checkpoint's linear shapes, CPU only."""
++    root = torch.nn.Module()
++    root.quant_method = None
++    for i in range(layers):
++        linears = dict(_MLP_LINEARS)
++        linears.update(_QSA_LINEARS if i in qsa_layer_ids else _GDN_LINEARS)
++        for name, (n, k) in linears.items():
++            layer = _linear(prefix=f"{prefix}.layers.{i}.{name}", n=n, k=k)
++            root.add_module(f"l{i}_{name.replace('.', '_')}", layer)
++    return root
++
++
++@pytest.mark.parametrize(
++    "suffix,eligible",
++    [
++        ("linear_attn.in_proj_qkvz", True),
++        ("linear_attn.in_proj_ba", False),
++        ("linear_attn.out_proj", True),
++        ("self_attn.qkv_proj", True),
++        ("self_attn.o_proj", True),
++        ("self_attn.index_qk_proj", False),
++        ("mlp.shared_expert.gate_up_proj", True),
++        ("mlp.shared_expert.down_proj", False),
++        ("mlp.gate", False),
++    ],
++)
++def test_spec_11b_eligibility_map(suffix: str, eligible: bool) -> None:
++    table = {**_GDN_LINEARS, **_QSA_LINEARS, **_MLP_LINEARS}
++    n, k = table[suffix]
++    layer = _linear(prefix=f"model.layers.3.{suffix}", n=n, k=k)
++    assert dense_w8a8._is_eligible(layer) is eligible
++
++
++def _claim_counts(monkeypatch, caplog, block: torch.nn.Module, twin: bool) -> list[str]:
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8", True, raising=False)
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8_TWIN", twin, raising=False)
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False, raising=False)
++    _cuda80(monkeypatch)
++    monkeypatch.setattr(dense_w8a8, "LinearBase", object)
++    with caplog.at_level(
++        logging.INFO, logger="vllm.models.qwen4_exp.nvidia.dense_w8a8"
++    ):
++        enable_qwen4exp_dense_w8a8(block)
++    return [r.getMessage() for r in caplog.records]
++
++
++def test_boot_claim_line_replays_the_certified_counts(monkeypatch, caplog) -> None:
++    """SPEC 1.1b: one claimed triple per layer, the shape of 39/36/36/33."""
++    for layers, claimed in ((13, 39), (12, 36), (11, 33)):
++        block = _fake_block("model", layers, qsa_layer_ids={2, 5, 8})
++        messages = _claim_counts(monkeypatch, caplog, block, twin=True)
++        assert any(f"from batch M=512: {claimed} of " in m for m in messages)
++        # Each QSA layer keeps its o_proj on bf16: no producer can emit it.
++        unproduced = 3
++        assert any(
++            f"tier T2: producer-emitted twins planned for {claimed - unproduced}"
++            f" of {claimed} claimed linears; {unproduced} claimed linears"
++            " keep bf16" in m
++            for m in messages
++        )
++
++
++def test_claim_line_stays_silent_without_twin_env(monkeypatch, caplog) -> None:
++    block = _fake_block("model", 13, qsa_layer_ids=set())
++    messages = _claim_counts(monkeypatch, caplog, block, twin=False)
++    assert not any("tier T2" in m for m in messages)
++    assert any("from batch M=512: 39 of " in m for m in messages)
++
++
++def test_mtp_draft_replays_the_mtp_3_shape(monkeypatch, caplog) -> None:
++    """The walk runs on the draft module too: its one QSA layer claims 3."""
++    block = _fake_block("mtp", 1, qsa_layer_ids={0})
++    messages = _claim_counts(monkeypatch, caplog, block, twin=True)
++    assert any("from batch M=512: 3 of " in m for m in messages)
++    assert any("twins planned for 2 of 3 claimed linears; 1 claimed" in m
++               for m in messages)
++
++
++@pytest.mark.parametrize(
++    "prefix,producer",
++    [
++        ("model.layers.3.linear_attn.in_proj_qkvz", "hc"),
++        ("model.layers.3.self_attn.qkv_proj", "hc"),
++        ("model.layers.3.mlp.shared_expert.gate_up_proj", "hc"),
++        ("model.layers.3.linear_attn.out_proj", "gdn"),
++        ("model.layers.3.self_attn.o_proj", None),
++    ],
++)
++def test_twin_producer_map(prefix: str, producer: str | None) -> None:
++    found = dense_w8a8._twin_producer(prefix)
++    assert (found[1] if found else None) == producer
++
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 6b45a36df1..baa7633283 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -133,6 +133,7 @@ if TYPE_CHECKING:
+     VLLM_QWEN4EXP_DRAFT_W8A8: bool = False
+     VLLM_QWEN4EXP_DENSE_W8A8: bool = False
+     VLLM_QWEN4EXP_DENSE_W8A8_MIN_M: int = 512
++    VLLM_QWEN4EXP_DENSE_W8A8_TWIN: bool = False
+     VLLM_MAMBA_CHECKPOINT_BLOCK_PIN: bool = False
+     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
+     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
+@@ -1214,6 +1215,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_QWEN4EXP_DENSE_W8A8_MIN_M": lambda: int(
+         os.environ.get("VLLM_QWEN4EXP_DENSE_W8A8_MIN_M", "512")
+     ),
++    # Tier T2 of the dense W8A8 arm (0005 SPEC 1.3): claimed linears read an
++    # int8 twin emitted by the kernel that writes their input activation, so
++    # the arm adds no quant or staging launch. A linear whose producer emits
++    # no twin runs bf16 instead of quantizing for itself. Only read when
++    # VLLM_QWEN4EXP_DENSE_W8A8 is on; off keeps the per-call quant arm.
++    "VLLM_QWEN4EXP_DENSE_W8A8_TWIN": lambda: (
++        os.getenv("VLLM_QWEN4EXP_DENSE_W8A8_TWIN", "0").lower() in ("1", "true")
++    ),
+     # Timeout in seconds for keeping HTTP connections alive in API server
+     "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": lambda: int(
+         os.environ.get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE", "5")
+diff --git a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+index 6a8a191025..5acefbda01 100644
+--- a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
++++ b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+@@ -25,6 +25,13 @@ graph replay on 2026-10-23 (results.md, "The dense int8 arm at decode M under
+ graph replay"), the arm runs 1.19-1.50x over the bf16 GEMM at M=5 on the five
+ large dense shapes, and 0.82-0.92x on two of them at M=40. Read once at enable
+ time, so the choice is fixed before capture.
++
++`VLLM_QWEN4EXP_DENSE_W8A8_TWIN=1` moves the arm to tier T2 of the 0005 SPEC
++(section 1.3): every int8 activation is produced by the kernel that already
++writes that tensor, and a claimed linear reads that twin instead of quantizing
++for itself. The twin sites, their coverage, and the claimed linears that keep
++bf16 because no kernel that must run can emit their twin without a launch of
++its own, are recorded next to the eligibility table below.
+ """
+ 
+ import re
+@@ -59,6 +66,27 @@ _ELIGIBLE_SUFFIX = re.compile(
+     r"\.(?:qkv_proj|o_proj|in_proj_qkvz|in_proj_ba|out_proj|gate_up_proj|down_proj)$"
+ )
+ 
++# Tier T2 producer sites (0005 SPEC 1.3): the claimed-input suffix, the module
++# suffix of the producer that writes that input, and the kind of fusion. A
++# claimed linear matching none of these (the QSA `o_proj`, fed by the sparse
++# attention kernel, which tiles per token-head and cannot reduce a row scale
++# in one program) keeps its bf16 GEMM: no kernel that already runs can emit
++# its twin without an added launch, and AC1 forbids adding one.
++_TWIN_SUFFIXES: tuple[tuple[str, str, str], ...] = (
++    (".linear_attn.in_proj_qkvz", ".attn_hyper_connection", "hc"),
++    (".self_attn.qkv_proj", ".attn_hyper_connection", "hc"),
++    (".mlp.shared_expert.gate_up_proj", ".mlp_hyper_connection", "hc"),
++    (".linear_attn.out_proj", ".linear_attn", "gdn"),
++)
++
++
++def _twin_producer(prefix: str) -> tuple[str, str] | None:
++    """Return `(producer module prefix, kind)` for a claimed input, or None."""
++    for suffix, owner_suffix, kind in _TWIN_SUFFIXES:
++        if prefix.endswith(suffix):
++            return prefix[: -len(suffix)] + owner_suffix, kind
++    return None
++
+ 
+ def quantize_weight_per_channel(
+     weight: torch.Tensor,
+@@ -98,6 +126,9 @@ class Qwen4ExpDenseW8A8LinearMethod(UnquantizedLinearMethod):
+     # so the branch a CUDA graph captures is decided before capture. The class
+     # default keeps a method built outside that walk on the prefill floor.
+     _qwen4exp_dense_w8a8_min_m = _DEFAULT_MIN_M
++    # Tier T2 (0005 SPEC 1.3): consume producer-emitted int8 twins and never
++    # quantize inside apply; a missing twin falls back to the bf16 GEMM.
++    _qwen4exp_dense_w8a8_twin = False
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+         super().process_weights_after_loading(layer)
+@@ -160,8 +191,10 @@ def enable_qwen4exp_dense_w8a8(module: torch.nn.Module) -> None:
+     # Read once, here: a CUDA graph bakes whichever branch it captures, so the
+     # floor must not move after this walk.
+     min_m = max(1, envs.VLLM_QWEN4EXP_DENSE_W8A8_MIN_M)
++    twin_mode = envs.VLLM_QWEN4EXP_DENSE_W8A8_TWIN
+ 
+     swapped = 0
++    claimed: list[LinearBase] = []
+     for child in module.modules():
+         if not isinstance(child, LinearBase):
+             continue
+@@ -176,6 +209,8 @@ def enable_qwen4exp_dense_w8a8(module: torch.nn.Module) -> None:
+         method.__class__ = Qwen4ExpDenseW8A8LinearMethod
+         arm = cast(Qwen4ExpDenseW8A8LinearMethod, method)
+         arm._qwen4exp_dense_w8a8_min_m = min_m
++        arm._qwen4exp_dense_w8a8_twin = twin_mode
++        claimed.append(child)
+         swapped += 1
+     logger.info(
+         "Dense bf16 linears scored as W8A8 int8 via CUTLASS from batch M=%d: "
+@@ -184,3 +219,16 @@ def enable_qwen4exp_dense_w8a8(module: torch.nn.Module) -> None:
+         swapped,
+         sum(isinstance(c, LinearBase) for c in module.modules()),
+     )
++    if twin_mode:
++        armed = sum(
++            _twin_producer(getattr(child, "prefix", "") or "") is not None
++            for child in claimed
++        )
++        logger.info(
++            "Dense W8A8 int8 tier T2: producer-emitted twins planned for %d of "
++            "%d claimed linears; %d claimed linears keep bf16 (no in-kernel "
++            "producer)",
++            armed,
++            swapped,
++            swapped - armed,
++        )
+-- 
+2.55.0
+
+
+From cc7d29dc1e070131ab05cd2156823a674db43851 Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:37:00 +0100
+Subject: [PATCH 2/5] [Perf][Qwen4Exp] Emit dense int8 twins from the kernels
+ that write them
+
+0005 SPEC 1.3 (SITES table), tier T2 of arm 1. The quantization of every
+claimed int8 activation moves into a kernel that already runs:
+
+- hc_gate_mix (nvidia/ops/hc.py) owns the attention and MLP block
+  inputs; an EMIT_INT8 mode covers a whole row per program and writes
+  the dynamic per-token int8 twin plus row scales beside the bf16
+  output, quantized from the bf16-rounded row like scaled_int8_quant
+  sees it. GatedResidual posts the twin through Int8Twin when a claimed
+  consumer is wired and its key is not hidden (AC4).
+- The GDN gated norm (new ops/gdn_norm_twin.py) owns out_proj's input;
+  the norm math mirrors the shared qwen3_5 fused kernel, and the twin
+  comes from the rounded output in a second loop over the row, so one
+  launch replaces the norm and the quant pair. It is installed via the
+  existing fused_gdn_gated_rms_norm seam, per claimed layer only.
+- enable_qwen4exp_dense_w8a8 wires producers to consumers by layer
+  prefix (the SPEC 1.1b classes) and exposes kInt8DynamicTokenSym on
+  each claimed input; unwired claimed linears get nothing.
+
+Sites that cannot emit without a launch, recorded per AC1 (they keep
+bf16, no quant moves into the GEMM): the QSA o_proj family (12 target
+layers + the MTP o_proj), fed by the split-K sparse attention kernel
+that tiles per token-head and cannot reduce a row scale in one program.
+That is 13 of 147 passes (8.8%), against the 1/3 T2-collapse stop rule;
+claimable dense family 5.286 GB of the 5.664 GB patch 7 models.
+
+CPU-only so far: producers and bookkeeping are tested, the int8 GEMM
+still does not read the twin.
+---
+ tests/models/qwen4_exp/test_dense_w8a8.py     |  38 +-
+ tests/models/qwen4_exp/test_int8_twin.py      | 480 ++++++++++++++++++
+ vllm/models/qwen4_exp/nvidia/dense_w8a8.py    |  89 +++-
+ .../qwen4_exp/nvidia/hyperconnection.py       |   9 +
+ vllm/models/qwen4_exp/nvidia/int8_twin.py     | 103 ++++
+ .../qwen4_exp/nvidia/ops/gdn_norm_twin.py     | 145 ++++++
+ vllm/models/qwen4_exp/nvidia/ops/hc.py        |  50 +-
+ 7 files changed, 902 insertions(+), 12 deletions(-)
+ create mode 100644 tests/models/qwen4_exp/test_int8_twin.py
+ create mode 100644 vllm/models/qwen4_exp/nvidia/int8_twin.py
+ create mode 100644 vllm/models/qwen4_exp/nvidia/ops/gdn_norm_twin.py
+
+diff --git a/tests/models/qwen4_exp/test_dense_w8a8.py b/tests/models/qwen4_exp/test_dense_w8a8.py
+index 6f4f639819..0732b7670b 100644
+--- a/tests/models/qwen4_exp/test_dense_w8a8.py
++++ b/tests/models/qwen4_exp/test_dense_w8a8.py
+@@ -425,15 +425,41 @@ _MLP_LINEARS = {
+ 
+ 
+ def _fake_block(prefix: str, layers: int, qsa_layer_ids: set[int]) -> torch.nn.Module:
+-    """A decoder-layer subtree with the checkpoint's linear shapes, CPU only."""
++    """A decoder-layer subtree with the checkpoint's shapes and module names.
++
++    Hierarchical so the tier T2 wiring walk resolves producer owners by
++    prefix (`attn_hyper_connection`, `mlp_hyper_connection`, `linear_attn`).
++    """
+     root = torch.nn.Module()
+     root.quant_method = None
++    scope = torch.nn.Module()
++    scope.quant_method = None
++    root.add_module(prefix or "model", scope)
++    top = torch.nn.Module()
++    top.quant_method = None
++    scope.add_module("layers", top)
+     for i in range(layers):
++        block = torch.nn.Module()
++        block.quant_method = None
++        for hc in ("attn_hyper_connection", "mlp_hyper_connection"):
++            stub = torch.nn.Module()
++            stub.quant_method = None
++            block.add_module(hc, stub)
+         linears = dict(_MLP_LINEARS)
+         linears.update(_QSA_LINEARS if i in qsa_layer_ids else _GDN_LINEARS)
+         for name, (n, k) in linears.items():
++            *owner_parts, leaf = name.split(".")
++            owner = block
++            for part in owner_parts:
++                child = getattr(owner, part, None)
++                if child is None:
++                    child = torch.nn.Module()
++                    child.quant_method = None
++                    owner.add_module(part, child)
++                owner = child
+             layer = _linear(prefix=f"{prefix}.layers.{i}.{name}", n=n, k=k)
+-            root.add_module(f"l{i}_{name.replace('.', '_')}", layer)
++            owner.add_module(leaf, layer)
++        top.add_module(str(i), block)
+     return root
+ 
+ 
+@@ -480,7 +506,7 @@ def test_boot_claim_line_replays_the_certified_counts(monkeypatch, caplog) -> No
+         # Each QSA layer keeps its o_proj on bf16: no producer can emit it.
+         unproduced = 3
+         assert any(
+-            f"tier T2: producer-emitted twins planned for {claimed - unproduced}"
++            f"tier T2: producer-emitted twins wired for {claimed - unproduced}"
+             f" of {claimed} claimed linears; {unproduced} claimed linears"
+             " keep bf16" in m
+             for m in messages
+@@ -499,8 +525,9 @@ def test_mtp_draft_replays_the_mtp_3_shape(monkeypatch, caplog) -> None:
+     block = _fake_block("mtp", 1, qsa_layer_ids={0})
+     messages = _claim_counts(monkeypatch, caplog, block, twin=True)
+     assert any("from batch M=512: 3 of " in m for m in messages)
+-    assert any("twins planned for 2 of 3 claimed linears; 1 claimed" in m
+-               for m in messages)
++    assert any(
++        "twins wired for 2 of 3 claimed linears; 1 claimed" in m for m in messages
++    )
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -516,4 +543,3 @@ def test_mtp_draft_replays_the_mtp_3_shape(monkeypatch, caplog) -> None:
+ def test_twin_producer_map(prefix: str, producer: str | None) -> None:
+     found = dense_w8a8._twin_producer(prefix)
+     assert (found[1] if found else None) == producer
+-
+diff --git a/tests/models/qwen4_exp/test_int8_twin.py b/tests/models/qwen4_exp/test_int8_twin.py
+new file mode 100644
+index 0000000000..d13f073608
+--- /dev/null
++++ b/tests/models/qwen4_exp/test_int8_twin.py
+@@ -0,0 +1,480 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""CPU tests for the tier T2 producer-emitted int8 twins (0005 SPEC 1.3).
++
++No GPU is needed: the Triton twin producers are recorded at their kernel
++launch boundary, and the twin handle bookkeeping runs on CPU tensors. The
++kernel numerics tests sit behind a CUDA gate.
++"""
++
++import os
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm import envs
++from vllm.model_executor.layers.fusion.quant_activation import (
++    QuantizedActivation,
++    as_quantized_activation,
++    get_input_quant_key,
++)
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    kInt8DynamicTokenSym,
++)
++from vllm.models.qwen4_exp.nvidia import dense_w8a8, hyperconnection
++from vllm.models.qwen4_exp.nvidia.dense_w8a8 import enable_qwen4exp_dense_w8a8
++from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
++from vllm.models.qwen4_exp.nvidia.int8_twin import Int8Twin
++from vllm.models.qwen4_exp.nvidia.ops import gdn_norm_twin, hc
++from vllm.platforms import current_platform
++
++from .test_dense_w8a8 import _cuda80, _fake_block
++
++# --- the twin slot: shape/dtype/scale bookkeeping, off-device ---
++
++
++def _consumer(hidden: bool = False) -> torch.nn.Module:
++    layer = torch.nn.Module()
++    layer._input_quant_key = kInt8DynamicTokenSym
++    layer.requires_unquantized_input = hidden
++    return layer
++
++
++def _post(twin: Int8Twin, rows: int = 5, cols: int = 8) -> torch.Tensor:
++    origin = torch.randn(rows, cols, dtype=torch.bfloat16)
++    data = torch.randint(-127, 128, (rows, cols), dtype=torch.int8)
++    scale = torch.rand(rows, 1, dtype=torch.float32)
++    twin.emit(origin, data, scale)
++    return origin
++
++
++def test_twin_match_returns_the_posted_activation() -> None:
++    consumer = _consumer()
++    twin = Int8Twin(consumer)
++    origin = _post(twin)
++
++    qa = twin.match(origin)
++
++    assert isinstance(qa, QuantizedActivation)
++    assert qa.quant_key == kInt8DynamicTokenSym
++    assert qa.orig_dtype == torch.bfloat16 and qa.orig_shape == origin.shape
++    assert qa.data.dtype == torch.int8 and qa.scale.dtype == torch.float32
++    # The consumer-side contract narrows it and misrouting raises.
++    assert as_quantized_activation(qa, kInt8DynamicTokenSym) is qa
++
++
++def test_twin_match_rejects_anything_but_its_own_tensor() -> None:
++    twin = Int8Twin(_consumer())
++    origin = _post(twin)
++
++    assert twin.match(origin.view(5, 8)) is not None, "views keep the twin"
++    assert twin.match(origin[:4]) is None, "row count must agree"
++    assert twin.match(origin.clone()) is None, "a copy is not the producer's tensor"
++    assert twin.match(torch.randn(5, 8, dtype=torch.bfloat16)) is None
++    assert twin.match(torch.randn(5, 9, dtype=torch.bfloat16)) is None
++
++
++def test_twin_match_after_forget() -> None:
++    twin = Int8Twin(_consumer())
++    origin = _post(twin)
++    twin.forget()
++    assert twin.match(origin) is None
++
++
++@pytest.mark.parametrize(
++    "rows,cols,srows,scols,dtype",
++    [
++        (5, 8, 5, 1, torch.int8),  # valid
++        (4, 8, 5, 1, torch.int8),  # data rows != scale rows
++        (5, 8, 5, 1, torch.float32),  # data not int8
++        (5, 8, 5, 8, torch.int8),  # scale not per row
++    ],
++)
++def test_twin_emit_validates_the_post(
++    rows: int, cols: int, srows: int, scols: int, dtype: torch.dtype
++) -> None:
++    twin = Int8Twin(_consumer())
++    origin = torch.randn(5, cols, dtype=torch.bfloat16)
++    data = torch.zeros(rows, cols, dtype=dtype)
++    scale = torch.ones(srows, scols, dtype=torch.float32)
++    if (rows, srows, scols, dtype) != (5, 5, 1, torch.int8):
++        with pytest.raises(ValueError):
++            twin.emit(origin, data, scale)
++    else:
++        twin.emit(origin, data, scale)
++        assert twin.match(origin) is not None
++
++
++def test_should_emit_follows_the_hidden_key_guard() -> None:
++    consumer = _consumer()
++    twin = Int8Twin(consumer)
++    assert twin.should_emit()
++    # AC4: a bf16-only reader on the same input hides the key, and the twin
++    # stops being produced while the bf16 output stays valid.
++    consumer.requires_unquantized_input = True
++    assert not twin.should_emit()
++    assert get_input_quant_key(consumer) is None
++
++
++# --- producer 1: the hyper-connection gate+mix kernel ---
++
++
++class _FakeUp:
++    def __init__(self, gate: torch.Tensor) -> None:
++        self.gate = gate
++        self.weight = torch.zeros(4, 8, dtype=torch.bfloat16)
++
++    def __call__(self, lowrank: torch.Tensor) -> torch.Tensor:
++        return self.gate
++
++
++def _sm80(monkeypatch, target) -> None:
++    monkeypatch.setattr(
++        target,
++        "current_platform",
++        SimpleNamespace(
++            is_device_capability_family=lambda family: False,
++            is_device_capability=lambda cap: cap == 80,
++        ),
++    )
++
++
++def _mix_stub(twin, gate: torch.Tensor) -> SimpleNamespace:
++    return SimpleNamespace(
++        input_mix_weight_up=_FakeUp(gate),
++        hc_count=4,
++        _int8_twin=twin,
++        _use_hc_up_gate_mix_small_m=False,
++        _use_hc_up_gate_mix_tcgen05=False,
++        _use_hc_up_gate_mix_triton=False,
++    )
++
++
++def _up_gate_mix(monkeypatch, twin) -> list:
++    gate = torch.randn(5, 32, dtype=torch.bfloat16)
++    xn = torch.randn(5, 32, dtype=torch.bfloat16)
++    calls: list = []
++
++    def fake_hc_gate_mix(x, g, hc_count, **kw):
++        calls.append(kw)
++        out = torch.zeros(x.shape[0], x.shape[1] // hc_count, dtype=x.dtype)
++        if kw.get("emit_int8"):
++            q = torch.zeros_like(out, dtype=torch.int8)
++            scale = torch.zeros(out.shape[0], 1, dtype=torch.float32)
++            return out, q, scale
++        return out
++
++    monkeypatch.setattr(hyperconnection, "hc_gate_mix", fake_hc_gate_mix)
++    _sm80(monkeypatch, hyperconnection)
++    block = GatedResidual._up_gate_mix(_mix_stub(twin, gate), torch.zeros(5, 4), xn)
++    return calls, block
++
++
++def test_unwired_hc_mix_calls_the_kernel_exactly_as_before(monkeypatch) -> None:
++    calls, _ = _up_gate_mix(monkeypatch, None)
++    assert calls == [{}]  # no new kwargs on the env-off call
++
++
++def test_wired_hc_mix_emits_one_launch_and_posts_the_twin(monkeypatch) -> None:
++    posted: list = []
++    twin = SimpleNamespace(
++        should_emit=lambda: True,
++        emit=lambda origin, q, scale: posted.append((origin, q, scale)),
++    )
++    calls, block = _up_gate_mix(monkeypatch, twin)
++
++    # AC1/AC2: the twin rides the mix launch that already runs; one call,
++    # one launch, twin posted for the exact tensor the consumers read.
++    assert calls == [{"emit_int8": True}]
++    assert len(posted) == 1 and posted[0][0] is block
++    assert posted[0][1].dtype == torch.int8 and posted[0][2].shape == (5, 1)
++
++
++def test_hc_mix_skips_the_twin_when_the_key_is_hidden(monkeypatch) -> None:
++    twin = SimpleNamespace(
++        should_emit=lambda: False,
++        emit=lambda *a: pytest.fail("emitted a twin for a hidden key"),
++    )
++    calls, _ = _up_gate_mix(monkeypatch, twin)
++    assert calls == [{}]
++
++
++class _KernelRecorder:
++    def __init__(self) -> None:
++        self.launches: list = []
++
++    def __getitem__(self, grid):
++        def _launch(*args, **kwargs):
++            self.launches.append((grid, args, kwargs))
++
++        return _launch
++
++
++def test_hc_gate_mix_emit_mode_allocates_and_launches_once(monkeypatch) -> None:
++    monkeypatch.setattr(
++        hc, "current_platform", SimpleNamespace(is_arch_support_pdl=lambda: False)
++    )
++    rec = _KernelRecorder()
++    monkeypatch.setattr(hc, "_hc_gate_mix_kernel", rec)
++
++    x = torch.randn(5, 32, dtype=torch.bfloat16)
++    out, q, scale = hc.hc_gate_mix(x, x.clone(), 4, emit_int8=True)
++
++    assert len(rec.launches) == 1
++    ((grid, _, _),) = rec.launches
++    assert grid[0] == 5, "one program per row so the row scale needs no pass"
++    assert out.shape == (5, 8) and out.dtype == torch.bfloat16
++    assert q.shape == (5, 8) and q.dtype == torch.int8
++    assert scale.shape == (5, 1) and scale.dtype == torch.float32
++
++    out_plain = hc.hc_gate_mix(x, x.clone(), 4)
++    assert len(rec.launches) == 2
++    assert isinstance(out_plain, torch.Tensor)
++
++
++# --- producer 2: the GDN gated norm posting out_proj's twin ---
++
++
++def _gdn_cb_case(monkeypatch, hidden: bool):
++    rows, heads, dim = 5, 3, 8
++    consumer = _consumer(hidden=hidden)
++    twin = Int8Twin(consumer)
++    seen: dict = {}
++
++    def fake_kernel(**kwargs):
++        seen.update(kwargs)
++        kwargs["out"].copy_(
++            kwargs["x"] * 0.5
++        )  # deterministic stand-in for the norm math
++
++    def fake_norm(x3, z3):
++        seen["norm_shapes"] = (tuple(x3.shape), tuple(z3.shape))
++        return torch.ones_like(x3)
++
++    monkeypatch.setattr(dense_w8a8, "gdn_gated_rms_norm_int8_twin", fake_kernel)
++    gdn = SimpleNamespace(norm=fake_norm)
++    cb = dense_w8a8._make_gdn_norm_twin(gdn, twin)
++
++    packed = torch.randn(rows, heads * dim + 4, dtype=torch.bfloat16)
++    x = packed[:, : heads * dim].contiguous()
++    z_strided = packed[:, 2 : 2 + heads * dim]
++    out = torch.zeros_like(x)
++    ret = cb(
++        x=x,
++        z=z_strided,
++        weight=torch.randn(dim, dtype=torch.bfloat16),
++        out=out,
++        out_proj=consumer,
++        eps=1e-6,
++        num_v_heads=heads,
++        head_v_dim=dim,
++        norm_before_gate=True,
++        activation="silu",
++    )
++    return x, out, ret, twin, seen
++
++
++def test_gdn_norm_cb_emits_the_twin_for_its_consumer(monkeypatch) -> None:
++    x, out, ret, twin, seen = _gdn_cb_case(monkeypatch, hidden=False)
++
++    assert ret is out  # out_proj reads the same bf16 tensor as before
++    assert seen["x"] is x
++    assert seen["z"].shape == x.shape and seen["z"].stride(-1) == 1
++    assert seen["q"].shape == x.shape and seen["q"].dtype == torch.int8
++    assert seen["scale"].shape == (x.shape[0], 1)
++    qa = twin.match(ret)
++    assert qa is not None and qa.data is seen["q"] and qa.scale is seen["scale"]
++
++
++def test_gdn_norm_cb_falls_back_to_the_layer_norm_when_hidden(monkeypatch) -> None:
++    x, out, ret, twin, seen = _gdn_cb_case(monkeypatch, hidden=True)
++
++    # AC4: the exact RMSNormGated call of the unfused path, on 3-D views.
++    assert "q" not in seen
++    assert seen["norm_shapes"] == ((5, 3, 8), (5, 3, 8))
++    assert ret.shape == x.shape and bool(ret.eq(1).all())
++    assert twin.match(ret) is None
++
++
++def test_gdn_norm_twin_wrapper_launches_and_checks(monkeypatch) -> None:
++    rec = _KernelRecorder()
++    monkeypatch.setattr(gdn_norm_twin, "_gdn_gated_rms_norm_int8_twin_kernel", rec)
++    rows, heads, dim = 5, 3, 8
++    x = torch.randn(rows, heads * dim, dtype=torch.bfloat16)
++    out = torch.zeros_like(x)
++    q = torch.zeros_like(x, dtype=torch.int8)
++    scale = torch.zeros(rows, 1, dtype=torch.float32)
++
++    gdn_norm_twin.gdn_gated_rms_norm_int8_twin(
++        x=x,
++        z=x,
++        weight=torch.randn(dim, dtype=torch.bfloat16),
++        out=out,
++        eps=1e-6,
++        num_v_heads=heads,
++        head_v_dim=dim,
++        norm_before_gate=True,
++        activation="silu",
++        q=q,
++        scale=scale,
++    )
++
++    assert len(rec.launches) == 1
++    ((grid, _, kwargs),) = rec.launches
++    assert grid == (rows,)
++    assert kwargs["D"] == dim and kwargs["NORM_BEFORE_GATE"] is True
++
++    with pytest.raises(AssertionError):
++        gdn_norm_twin.gdn_gated_rms_norm_int8_twin(
++            x=x,
++            z=x,
++            weight=torch.randn(dim, dtype=torch.bfloat16),
++            out=out,
++            eps=1e-6,
++            num_v_heads=heads,
++            head_v_dim=dim,
++            norm_before_gate=True,
++            activation="silu",
++            q=q.float(),
++            scale=scale,
++        )
++
++
++# --- the enable-time wiring walk ---
++
++
++def _enable_twin(monkeypatch, tree: torch.nn.Module) -> None:
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8", True, raising=False)
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8_TWIN", True, raising=False)
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False, raising=False)
++    _cuda80(monkeypatch)
++    monkeypatch.setattr(dense_w8a8, "LinearBase", object)
++    enable_qwen4exp_dense_w8a8(tree)
++
++
++def _named(tree: torch.nn.Module, dotted: str) -> torch.nn.Module:
++    module = tree
++    for part in dotted.split("."):
++        module = getattr(module, part)
++    return module
++
++
++@pytest.fixture
++def twin_tree() -> torch.nn.Module:
++    return _fake_block("model", 2, qsa_layer_ids={1})
++
++
++def test_wiring_attaches_each_twin_to_its_producer(monkeypatch, twin_tree) -> None:
++    _enable_twin(monkeypatch, twin_tree)
++
++    l0 = "model.layers.0"
++    qkvz = _named(twin_tree, f"{l0}.linear_attn.in_proj_qkvz")
++    out_proj = _named(twin_tree, f"{l0}.linear_attn.out_proj")
++    gate_up = _named(twin_tree, f"{l0}.mlp.shared_expert.gate_up_proj")
++    assert qkvz._qwen4exp_int8_twin is (
++        _named(twin_tree, f"{l0}.attn_hyper_connection")._int8_twin
++    )
++    assert gate_up._qwen4exp_int8_twin is (
++        _named(twin_tree, f"{l0}.mlp_hyper_connection")._int8_twin
++    )
++    gdn = _named(twin_tree, f"{l0}.linear_attn")
++    assert out_proj._qwen4exp_int8_twin.consumer() is out_proj
++    assert gdn._fused_gdn_gated_rms_norm is not None
++    for layer in (qkvz, out_proj, gate_up):
++        assert get_input_quant_key(layer) == kInt8DynamicTokenSym
++
++
++def test_qsa_o_proj_stays_unwired_and_bf16(monkeypatch, twin_tree) -> None:
++    _enable_twin(monkeypatch, twin_tree)
++
++    o_proj = _named(twin_tree, "model.layers.1.self_attn.o_proj")
++    qkv = _named(twin_tree, "model.layers.1.self_attn.qkv_proj")
++    assert not hasattr(o_proj, "_qwen4exp_int8_twin")
++    assert get_input_quant_key(o_proj) is None
++    # Its sibling on the same block input is still armed.
++    assert get_input_quant_key(qkv) == kInt8DynamicTokenSym
++
++
++def test_wiring_gives_every_claimed_linear_a_slot_or_bf16(
++    monkeypatch, twin_tree
++) -> None:
++    _enable_twin(monkeypatch, twin_tree)
++
++    armed = [
++        name
++        for name, mod in twin_tree.named_modules()
++        if hasattr(mod, "_qwen4exp_int8_twin")
++    ]
++    # GDN layer: in_proj_qkvz + out_proj + gate_up. QSA layer: qkv + gate_up.
++    assert len(armed) == 5
++    assert all(
++        name.endswith(("in_proj_qkvz", "out_proj", "gate_up_proj", "qkv_proj"))
++        for name in armed
++    )
++
++
++# --- kernel numerics: opt-in GPU tests ---
++# This campaign runs on a box that must stay idle, and the box session is
++# boot-only, so the Triton numerics never run in a parity pass. Set
++# VLLM_TEST_ALLOW_GPU_KERNELS=1 on a machine meant to be busy to execute them.
++
++GPU_KERNELS_OK = os.environ.get("VLLM_TEST_ALLOW_GPU_KERNELS") == "1"
++requires_gpu = pytest.mark.skipif(
++    not (GPU_KERNELS_OK and current_platform.is_cuda()),
++    reason="opt-in GPU kernel test (VLLM_TEST_ALLOW_GPU_KERNELS=1)",
++)
++
++
++@requires_gpu
++def test_hc_gate_mix_twin_quantizes_the_row_it_writes() -> None:
++    torch.manual_seed(0)
++    hc_count, hidden = 4, 2560
++    xn = torch.randn(5, hc_count * hidden, dtype=torch.bfloat16, device="cuda")
++    gate = torch.randn(5, hc_count * hidden, dtype=torch.bfloat16, device="cuda")
++
++    out = hc.hc_gate_mix(xn, gate, hc_count)
++    twin_out, q, scale = hc.hc_gate_mix(xn, gate, hc_count, emit_int8=True)
++    torch.testing.assert_close(out, twin_out, rtol=0, atol=0)
++
++    absmax = twin_out.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
++    ref_q = torch.round(twin_out.float() * (127.0 / absmax))
++    assert q.float().sub(ref_q).abs().max() <= 1.0
++    torch.testing.assert_close(scale, absmax / 127.0, rtol=1e-6, atol=0)
++
++
++@requires_gpu
++def test_gdn_norm_twin_matches_norm_then_quant() -> None:
++    torch.manual_seed(0)
++    rows, heads, dim = 5, 48, 128
++    x = torch.randn(rows, heads * dim, dtype=torch.bfloat16, device="cuda")
++    z = torch.randn(rows, heads * dim, dtype=torch.bfloat16, device="cuda")
++    weight = torch.randn(dim, dtype=torch.bfloat16, device="cuda")
++    out = torch.zeros_like(x)
++    q = torch.zeros_like(x, dtype=torch.int8)
++    scale = torch.zeros(rows, 1, dtype=torch.float32, device="cuda")
++
++    gdn_norm_twin.gdn_gated_rms_norm_int8_twin(
++        x=x,
++        z=z,
++        weight=weight,
++        out=out,
++        eps=1e-6,
++        num_v_heads=heads,
++        head_v_dim=dim,
++        norm_before_gate=True,
++        activation="silu",
++        q=q,
++        scale=scale,
++    )
++
++    x3 = x.view(rows, heads, dim).float()
++    var = x3.pow(2).mean(-1, keepdim=True)
++    y = x3 * torch.rsqrt(var + 1e-6) * weight.float()
++    y = (y * torch.nn.functional.silu(z.view(rows, heads, dim).float())).view(rows, -1)
++    torch.testing.assert_close(out, y.bfloat16(), rtol=1.6e-2, atol=1.6e-2)
++    y = y.bfloat16().float()
++    absmax = y.abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
++    torch.testing.assert_close(scale, absmax / 127.0, rtol=1e-5, atol=1e-8)
++    ref_q = torch.round(y * (127.0 / absmax))
++    assert q.float().sub(ref_q).abs().max() <= 1.0
+diff --git a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+index 5acefbda01..be596d711b 100644
+--- a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
++++ b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+@@ -46,8 +46,14 @@ from vllm.model_executor.layers.linear import (
+     LinearBase,
+     UnquantizedLinearMethod,
+ )
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    kInt8DynamicTokenSym,
++)
+ from vllm.platforms import current_platform
+ 
++from .int8_twin import Int8Twin
++from .ops.gdn_norm_twin import gdn_gated_rms_norm_int8_twin
++
+ logger = init_logger(__name__)
+ 
+ # int8 pays off at prefill sizes on every dense shape benched on 2026-10-22;
+@@ -172,6 +178,82 @@ def _is_eligible(layer: torch.nn.Module) -> bool:
+     return weight.dtype in (torch.bfloat16, torch.float16)
+ 
+ 
++def _make_gdn_norm_twin(
++    gdn: torch.nn.Module,
++    twin: Int8Twin,
++):
++    """Build the `fused_gdn_gated_rms_norm` callback posting `twin`.
++
++    Installed as the GDN layer's fused gated norm, so the kernel that already
++    writes the `out_proj` input also emits its int8 twin. When the consumer
++    hides its key (AC4, a bf16-only reader), the callback runs the layer's
++    own norm module, which is the exact call the unfused path makes.
++    """
++
++    def _norm_twin(
++        *,
++        x: torch.Tensor,
++        z: torch.Tensor,
++        weight: torch.Tensor,
++        out: torch.Tensor,
++        eps: float,
++        num_v_heads: int,
++        head_v_dim: int,
++        norm_before_gate: bool,
++        activation: str,
++        **kwargs: object,
++    ) -> torch.Tensor:
++        if not twin.should_emit():
++            x3 = x.view(x.shape[0], num_v_heads, head_v_dim)
++            z3 = z.view(z.shape[0], num_v_heads, head_v_dim)
++            return gdn.norm(x3, z3).view(x.shape)
++        q = torch.empty_like(x, dtype=torch.int8)
++        scale = torch.empty(x.shape[0], 1, dtype=torch.float32, device=x.device)
++        gdn_gated_rms_norm_int8_twin(
++            x=x,
++            z=z,
++            weight=weight,
++            out=out,
++            eps=eps,
++            num_v_heads=num_v_heads,
++            head_v_dim=head_v_dim,
++            norm_before_gate=norm_before_gate,
++            activation=activation,
++            q=q,
++            scale=scale,
++        )
++        twin.emit(out, q, scale)
++        return out
++
++    return _norm_twin
++
++
++def _wire_int8_twins(module: torch.nn.Module, claimed: list[LinearBase]) -> int:
++    """Attach each claimed linear to the producer that emits its int8 twin.
++
++    Returns the number of claimed linears that got a twin; the rest keep
++    their bf16 GEMM under tier T2 (1.3: no claimed linear quantizes itself).
++    """
++    named = dict(module.named_modules())
++    armed = 0
++    for child in claimed:
++        found = _twin_producer(getattr(child, "prefix", "") or "")
++        owner = named.get(found[0]) if found is not None else None
++        if owner is None:
++            continue
++        twin = Int8Twin(child)
++        # The contract field get_input_quant_key reads: producers re-check it
++        # per call, so a bf16-only reader hides the key and the twin stops.
++        child._input_quant_key = kInt8DynamicTokenSym
++        child._qwen4exp_int8_twin = twin
++        if found[1] == "gdn":
++            owner._fused_gdn_gated_rms_norm = _make_gdn_norm_twin(owner, twin)
++        else:
++            owner._int8_twin = twin
++        armed += 1
++    return armed
++
++
+ def enable_qwen4exp_dense_w8a8(module: torch.nn.Module) -> None:
+     """Swap the eligible dense linears of a Qwen4Exp module to W8A8 int8."""
+     if not envs.VLLM_QWEN4EXP_DENSE_W8A8:
+@@ -220,12 +302,9 @@ def enable_qwen4exp_dense_w8a8(module: torch.nn.Module) -> None:
+         sum(isinstance(c, LinearBase) for c in module.modules()),
+     )
+     if twin_mode:
+-        armed = sum(
+-            _twin_producer(getattr(child, "prefix", "") or "") is not None
+-            for child in claimed
+-        )
++        armed = _wire_int8_twins(module, claimed)
+         logger.info(
+-            "Dense W8A8 int8 tier T2: producer-emitted twins planned for %d of "
++            "Dense W8A8 int8 tier T2: producer-emitted twins wired for %d of "
+             "%d claimed linears; %d claimed linears keep bf16 (no in-kernel "
+             "producer)",
+             armed,
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index 4823856231..3f29792bf4 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -37,6 +37,7 @@ from ..common.hyperconnection import (
+     GroupedGemmaRMSNorm,
+     HyperConnectionConfig,
+ )
++from .int8_twin import Int8Twin
+ from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
+ from .ops.hc import (
+     SM100_DOWN_MIN_M,
+@@ -86,6 +87,9 @@ class GatedResidual(nn.Module):
+         self.hc_count = config.hc_count
+         self.hidden_size = config.hidden_size
+         self.use_combine = use_combine
++        # Stamped by enable_qwen4exp_dense_w8a8 for tier T2: when wired, the
++        # generic mix branch below emits the block input's int8 twin.
++        self._int8_twin: Int8Twin | None = None
+ 
+         norm_size = (
+             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
+@@ -232,6 +236,11 @@ class GatedResidual(nn.Module):
+                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
+ 
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
++        twin = self._int8_twin
++        if twin is not None and twin.should_emit():
++            block_input, q, scale = hc_gate_mix(xn, gate, self.hc_count, emit_int8=True)
++            twin.emit(block_input, q, scale)
++            return block_input
+         return hc_gate_mix(xn, gate, self.hc_count)
+ 
+     def mix(
+diff --git a/vllm/models/qwen4_exp/nvidia/int8_twin.py b/vllm/models/qwen4_exp/nvidia/int8_twin.py
+new file mode 100644
+index 0000000000..644bb9aaa1
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/int8_twin.py
+@@ -0,0 +1,103 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Producer-emitted int8 twins for the Qwen4Exp dense W8A8 arm (0005 T2).
++
++A producer kernel that already writes a bf16 activation also writes the int8
++row-quantized twin of that tensor (dynamic, per-token symmetric, the scale
++contract of `kInt8DynamicTokenSym`) and posts it here with the bf16 tensor it
++was made from. The claimed linear reads the twin in its `apply` instead of
++quantizing for itself, which is what keeps tier T2 at zero added launches
++(0005 SPEC 1.3, AC1).
++
++Emission is opt-out per consumer through `get_input_quant_key`, so a consumer
++that needs bf16 (`requires_unquantized_input`, set by LoRA) hides the key and
++the producer skips the twin. A consumer whose `apply` sees no matching twin
++runs the bf16 GEMM; it never quantizes for itself.
++"""
++
++import weakref
++
++import torch
++
++from vllm.model_executor.layers.fusion.quant_activation import (
++    QuantizedActivation,
++    get_input_quant_key,
++)
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    kInt8DynamicTokenSym,
++)
++
++
++class Int8Twin:
++    """One slot between a producer kernel and the linear that reads its twin."""
++
++    key = kInt8DynamicTokenSym
++
++    def __init__(self, consumer: torch.nn.Module) -> None:
++        self._consumer_ref = weakref.ref(consumer)
++        self._origin: torch.Tensor | None = None
++        self.data: torch.Tensor | None = None
++        self.scale: torch.Tensor | None = None
++        self.rows = 0
++
++    def consumer(self) -> torch.nn.Module | None:
++        return self._consumer_ref()
++
++    def should_emit(self) -> bool:
++        """Whether the wired consumer can still take an int8 input."""
++        consumer = self._consumer_ref()
++        return consumer is not None and get_input_quant_key(consumer) == self.key
++
++    def emit(
++        self,
++        origin: torch.Tensor,
++        data: torch.Tensor,
++        scale: torch.Tensor,
++    ) -> None:
++        """Post the twin of `origin` right after the producer kernel wrote it."""
++        if data.dtype is not torch.int8 or data.ndim != 2:
++            raise ValueError(
++                f"twin data must be 2D int8, got {data.shape} {data.dtype}"
++            )
++        if scale.dtype is not torch.float32 or scale.shape != (data.shape[0], 1):
++            raise ValueError(
++                f"twin scale must be (rows, 1) fp32, got {tuple(scale.shape)}"
++                f" {scale.dtype}"
++            )
++        self._origin = origin.detach()
++        self.data = data
++        self.scale = scale
++        self.rows = data.shape[0]
++
++    def match(self, x: torch.Tensor) -> QuantizedActivation | None:
++        """Return the posted twin when `x` is the tensor it was made from.
++
++        The posted slot holds a reference to the producer's buffer, so while
++        a twin stands, its address cannot be recycled under a matching `x`.
++        """
++        data, scale, origin = self.data, self.scale, self._origin
++        if (
++            data is None
++            or scale is None
++            or origin is None
++            or self.rows != x.shape[0]
++            or data.shape[1] != x.shape[-1]
++            or origin.data_ptr() != x.data_ptr()
++        ):
++            return None
++        return QuantizedActivation(
++            data=data,
++            scale=scale,
++            orig_dtype=x.dtype,
++            orig_shape=x.shape,
++            quant_key=self.key,
++        )
++
++    def forget(self) -> None:
++        self._origin = None
++        self.data = None
++        self.scale = None
++        self.rows = 0
++
++
++__all__ = ["Int8Twin"]
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/gdn_norm_twin.py b/vllm/models/qwen4_exp/nvidia/ops/gdn_norm_twin.py
+new file mode 100644
+index 0000000000..0e9cc2a39f
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/ops/gdn_norm_twin.py
+@@ -0,0 +1,145 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""GDN gated RMSNorm with a fused producer-emitted int8 twin (0005 T2).
++
++One kernel writes the bf16 norm output the `out_proj` GEMM consumes today
++and the dynamic per-token int8 twin plus its row scales, so the dense W8A8
++arm reads `out_proj`'s input without launching a quant of its own. The norm
++math mirrors `vllm/models/qwen3_5/common/fused_gdn_gated_norm.py`; each
++program owns one token row, and the second loop quantizes from the rounded
++bf16 output so the twin represents exactly the values the bf16 GEMM saw.
++"""
++
++import torch
++
++from vllm.model_executor.layers.quantization.utils.int8_utils import round_int8
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _gdn_gated_rms_norm_int8_twin_kernel(
++    x_ptr,
++    z_ptr,
++    w_ptr,
++    out_ptr,
++    q_ptr,
++    s_ptr,
++    stride_x,
++    stride_z,
++    stride_out,
++    stride_q,
++    num_heads,
++    eps,
++    D: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    NORM_BEFORE_GATE: tl.constexpr,
++    ACTIVATION: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.arange(0, BLOCK_D)
++    mask = cols < D
++    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
++    x_base = x_ptr + row * stride_x
++    z_base = z_ptr + row * stride_z
++    o_base = out_ptr + row * stride_out
++    q_base = q_ptr + row * stride_q
++
++    amax = tl.zeros([BLOCK_D], dtype=tl.float32)
++    for h in range(num_heads):
++        offs = h * D + cols
++        x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
++        if NORM_BEFORE_GATE:
++            var = tl.sum(x * x, axis=0) / D
++            y = x * tl.rsqrt(var + eps) * w
++            z = tl.load(z_base + offs, mask=mask, other=0.0).to(tl.float32)
++            if ACTIVATION == "swish" or ACTIVATION == "silu":
++                y = y * (z * tl.sigmoid(z))
++            elif ACTIVATION == "sigmoid":
++                y = y * tl.sigmoid(z)
++        else:
++            z = tl.load(z_base + offs, mask=mask, other=0.0).to(tl.float32)
++            if ACTIVATION == "swish" or ACTIVATION == "silu":
++                x = x * (z * tl.sigmoid(z))
++            elif ACTIVATION == "sigmoid":
++                x = x * tl.sigmoid(z)
++            var = tl.sum(x * x, axis=0) / D
++            y = x * tl.rsqrt(var + eps) * w
++        y = tl.where(mask, y, 0.0).to(out_ptr.dtype.element_ty)
++        tl.store(o_base + offs, y, mask=mask)
++        amax = tl.maximum(amax, tl.abs(y.to(tl.float32)))
++
++    absmax = tl.maximum(tl.max(amax, axis=0), 1e-10)
++    inv = 127.0 / absmax
++    for h in range(num_heads):
++        offs = h * D + cols
++        y = tl.load(o_base + offs, mask=mask, other=0.0).to(tl.float32)
++        tl.store(q_base + offs, round_int8(y * inv), mask=mask)
++    tl.store(s_ptr + row, absmax / 127.0)
++
++
++def gdn_gated_rms_norm_int8_twin(
++    *,
++    x: torch.Tensor,
++    z: torch.Tensor,
++    weight: torch.Tensor,
++    out: torch.Tensor,
++    eps: float,
++    num_v_heads: int,
++    head_v_dim: int,
++    norm_before_gate: bool,
++    activation: str,
++    q: torch.Tensor,
++    scale: torch.Tensor,
++) -> None:
++    """`out = gated_norm(x, z)` plus its int8 twin `q` and row scales.
++
++    Args:
++        x: (num_tokens, num_v_heads * head_v_dim), last dim contiguous.
++            May alias out.
++        z: same shape as x, last dim contiguous; typically a strided view
++            into the packed in_proj_qkvz output.
++        weight: (head_v_dim,) shared per-head norm weight.
++        out: (num_tokens, num_v_heads * head_v_dim), contiguous, bf16.
++        eps: RMS norm epsilon.
++        num_v_heads: number of V heads on this rank.
++        head_v_dim: per-head norm width.
++        norm_before_gate: if True, out = norm(x) * act(z), else
++            out = norm(x * act(z)).
++        activation: "silu"/"swish" or "sigmoid".
++        q: (num_tokens, num_v_heads * head_v_dim) int8 twin of out.
++        scale: (num_tokens, 1) fp32 per-token scales, absmax(out row) / 127.
++
++    """
++    assert x.dim() == 2 and x.shape == out.shape == q.shape
++    assert x.stride(-1) == 1 and z.stride(-1) == 1 and out.stride(-1) == 1
++    assert x.shape[1] == num_v_heads * head_v_dim
++    assert weight.shape == (head_v_dim,) and weight.stride(0) == 1
++    assert q.dtype is torch.int8 and q.stride(-1) == 1
++    assert scale.shape == (x.shape[0], 1) and scale.dtype is torch.float32
++
++    num_tokens = x.shape[0]
++    if num_tokens == 0:
++        return
++    block_d = triton.next_power_of_2(head_v_dim)
++    _gdn_gated_rms_norm_int8_twin_kernel[(num_tokens,)](
++        x,
++        z,
++        weight,
++        out,
++        q,
++        scale,
++        x.stride(0),
++        z.stride(0),
++        out.stride(0),
++        q.stride(0),
++        num_v_heads,
++        eps,
++        D=head_v_dim,
++        BLOCK_D=block_d,
++        NORM_BEFORE_GATE=norm_before_gate,
++        ACTIVATION=activation,
++        num_warps=4 if block_d <= 512 else 8,
++    )
++
++
++__all__ = ["gdn_gated_rms_norm_int8_twin"]
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/hc.py b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+index f82d4ed849..dc7f892aab 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+@@ -4,6 +4,7 @@
+ 
+ import torch
+ 
++from vllm.model_executor.layers.quantization.utils.int8_utils import round_int8
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
+@@ -126,12 +127,16 @@ def _hc_gate_mix_kernel(
+     x_ptr,
+     g_ptr,
+     y_ptr,
++    q_ptr,
++    s_ptr,
+     stride_x,
+     stride_g,
+     stride_y,
++    stride_q,
+     DIM: tl.constexpr,
+     HC: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
++    EMIT_INT8: tl.constexpr,
+     launch_pdl: tl.constexpr,
+ ) -> None:
+     HC_DIM: tl.constexpr = DIM // HC
+@@ -154,12 +159,29 @@ def _hc_gate_mix_kernel(
+         acc += tl.sigmoid(g.to(tl.float32)) * x.to(tl.float32)
+     acc /= HC
+ 
++    if EMIT_INT8:
++        # Dynamic per-token int8 of the row this program owns whole, so the
++        # dense W8A8 arm's GEMM reads a twin instead of launching its own
++        # quant (0005 SPEC 1.3). Quantized from the bf16-rounded row, like
++        # scaled_int8_quant on the stored output; scale contract matches
++        # per_token_quant_int8.
++        y = acc.to(y_ptr.dtype.element_ty).to(tl.float32)
++        absmax = tl.maximum(tl.max(tl.abs(tl.where(mask, y, 0.0))), 1e-10)
++        q = round_int8(y * (127.0 / absmax))
++        tl.store(q_ptr + row * stride_q + offs_inner, q, mask)
++        tl.store(s_ptr + row, absmax / 127.0)
++
+     if launch_pdl:
+         tl.extra.cuda.gdc_launch_dependents()
+     tl.store(y_ptr + row * stride_y + offs_inner, acc, mask)
+ 
+ 
+-def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
++def hc_gate_mix(
++    x: torch.Tensor,
++    gate: torch.Tensor,
++    hc_count: int,
++    emit_int8: bool = False,
++) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     N, DIM = gate.shape
+     assert x.shape == gate.shape
+     assert DIM % hc_count == 0
+@@ -168,17 +190,43 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
+ 
+     HC_DIM = DIM // hc_count
+     out = x.new_empty(N, HC_DIM)
++    if emit_int8:
++        # Emit mode covers a whole row per program; the bf16 math is shared.
++        q = x.new_empty(N, HC_DIM, dtype=torch.int8)
++        scale = x.new_empty(N, 1, dtype=torch.float32)
++        block_size = triton.next_power_of_2(HC_DIM)
++        _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, block_size))](
++            x,
++            gate,
++            out,
++            q,
++            scale,
++            x.stride(0),
++            gate.stride(0),
++            out.stride(0),
++            q.stride(0),
++            DIM,
++            hc_count,
++            block_size,
++            True,
++            launch_pdl=current_platform.is_arch_support_pdl(),
++        )
++        return out, q, scale
+     BLOCK_SIZE = 512
+     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
+         x,
+         gate,
+         out,
++        out,
++        out,
+         x.stride(0),
+         gate.stride(0),
+         out.stride(0),
++        0,
+         DIM,
+         hc_count,
+         BLOCK_SIZE,
++        False,
+         launch_pdl=current_platform.is_arch_support_pdl(),
+     )
+     return out
+-- 
+2.55.0
+
+
+From b98a6084fc8ab009d3fd279c7a8906e126a616c7 Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:39:23 +0100
+Subject: [PATCH 3/5] [Perf][Qwen4Exp] Score dense W8A8 GEMMs from the
+ producer-emitted twin
+
+0005 SPEC 1.3/4.1b tier T2 consumer side: in twin mode apply() reads the
+Int8Twin posted for this exact input tensor and hands its data and row
+scales to cutlass_scaled_mm, the same sm_80 CUTLASS int8 kernel patch 7
+already scores with (bound in this build as torch.ops._C and measured
+1.19-1.50x over the bf16 GEMM at the served decode shapes, so no triton
+fallback is wired). A claimed linear never calls scaled_int8_quant or
+x.contiguous() in twin mode: with no twin, a hidden key, a declined
+batch, or a 3-D input the bf16 GEMM replays unchanged (AC3), and no
+launch appears on the quant path (AC1 target: 0 added, patch 13 240).
+
+Ratio risk on the record: the 1.4 assumption behind every number in
+SPEC 4.2 is re-measured by arm 0 (the box graph-replay microbench at
+the served row classes 5/10/15/25/35) before any timing claim on this
+tree; at r=1.19 arm 1 is a predicted null and arm 0 decides NO-GO
+(SPEC 6.4).
+---
+ tests/models/qwen4_exp/test_int8_twin.py   | 146 +++++++++++++++++++++
+ vllm/models/qwen4_exp/nvidia/dense_w8a8.py |  18 +++
+ 2 files changed, 164 insertions(+)
+
+diff --git a/tests/models/qwen4_exp/test_int8_twin.py b/tests/models/qwen4_exp/test_int8_twin.py
+index d13f073608..ef4d69afc0 100644
+--- a/tests/models/qwen4_exp/test_int8_twin.py
++++ b/tests/models/qwen4_exp/test_int8_twin.py
+@@ -13,12 +13,14 @@ from types import SimpleNamespace
+ import pytest
+ import torch
+ 
++from vllm import _custom_ops as custom_ops
+ from vllm import envs
+ from vllm.model_executor.layers.fusion.quant_activation import (
+     QuantizedActivation,
+     as_quantized_activation,
+     get_input_quant_key,
+ )
++from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     kInt8DynamicTokenSym,
+ )
+@@ -341,6 +343,150 @@ def test_gdn_norm_twin_wrapper_launches_and_checks(monkeypatch) -> None:
+         )
+ 
+ 
++# --- consumer: the int8 GEMM reading a twin (AC1 at the call site) ---
++
++
++class _QuantSentinel(Exception):
++    pass
++
++
++def _linear_stub(prefix: str, n: int, k: int) -> torch.nn.Module:
++    layer = torch.nn.Module()
++    layer.prefix = prefix
++    layer.weight = torch.zeros(n, k, dtype=torch.bfloat16)
++    layer.bias = None
++    layer._input_quant_key = kInt8DynamicTokenSym
++    return layer
++
++
++def _wired_consumer(hidden: bool = False):
++    rows, k, n = 5, 8, 16
++    layer = _linear_stub(prefix="model.layers.0.linear_attn.out_proj", n=n, k=k)
++    twin = Int8Twin(layer)
++    origin = torch.randn(rows, k, dtype=torch.bfloat16)
++    q = torch.full((rows, k), 7, dtype=torch.int8)
++    scale = torch.full((rows, 1), 0.25, dtype=torch.float32)
++    twin.emit(origin, q, scale)
++    layer.requires_unquantized_input = hidden
++    return layer, twin, origin, q, scale
++
++
++def _twin_method(layer: torch.nn.Module, twin: Int8Twin | None):
++    method = dense_w8a8.Qwen4ExpDenseW8A8LinearMethod.__new__(
++        dense_w8a8.Qwen4ExpDenseW8A8LinearMethod
++    )
++    method._qwen4exp_dense_w8a8_min_m = 1
++    method._qwen4exp_dense_w8a8_twin = True
++    n, k = layer.weight.shape
++    layer._qwen4exp_dense_w8a8 = (
++        torch.zeros(k, n, dtype=torch.int8),
++        torch.ones(1, n, dtype=torch.float32),
++    )
++    if twin is not None:
++        layer._qwen4exp_int8_twin = twin
++    return method
++
++
++def _gemm_capture():
++    calls: list = []
++
++    def fake_cutlass_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias=None):
++        calls.append((a, scale_a))
++        return torch.zeros(a.shape[0], b.shape[1], dtype=out_dtype)
++
++    def exploding_quant(*args, **kwargs):
++        raise _QuantSentinel("tier T2 must not launch a quant of its own")
++
++    return calls, fake_cutlass_scaled_mm, exploding_quant
++
++
++def _bf16_sentinel(seen: list):
++    def bf16_apply(self, target, x, bias=None):
++        seen.append(x)
++        return torch.zeros(x.shape[0], target.weight.shape[0], dtype=x.dtype)
++
++    return bf16_apply
++
++
++def test_twin_hit_scores_int8_with_zero_quant_launches(monkeypatch) -> None:
++    layer, twin, origin, q, scale = _wired_consumer()
++    method = _twin_method(layer, twin)
++    calls, fake_gemm, fake_quant = _gemm_capture()
++    monkeypatch.setattr(custom_ops, "cutlass_scaled_mm", fake_gemm)
++    monkeypatch.setattr(custom_ops, "scaled_int8_quant", fake_quant)
++
++    out = method.apply(layer, origin)
++
++    assert out.shape == (5, 16) and out.dtype == torch.bfloat16
++    assert calls == [(q, scale)], "GEMM must read the producer's tensors"
++
++
++def test_twin_miss_falls_back_to_bf16_without_quantizing(monkeypatch) -> None:
++    layer, twin, origin, q, scale = _wired_consumer()
++    method = _twin_method(layer, twin)
++    calls, fake_gemm, fake_quant = _gemm_capture()
++    seen: list = []
++    monkeypatch.setattr(custom_ops, "cutlass_scaled_mm", fake_gemm)
++    monkeypatch.setattr(custom_ops, "scaled_int8_quant", fake_quant)
++    monkeypatch.setattr(UnquantizedLinearMethod, "apply", _bf16_sentinel(seen))
++
++    other = torch.randn(5, 8, dtype=torch.bfloat16)
++    method.apply(layer, other)
++    method.apply(layer, other.t().t())
++    assert len(seen) == 2 and seen[0] is other
++    assert calls == []
++
++
++def test_hidden_key_consumer_refuses_a_stale_twin(monkeypatch) -> None:
++    layer, twin, origin, q, scale = _wired_consumer(hidden=True)
++    method = _twin_method(layer, twin)
++    calls, fake_gemm, fake_quant = _gemm_capture()
++    seen: list = []
++    monkeypatch.setattr(custom_ops, "cutlass_scaled_mm", fake_gemm)
++    monkeypatch.setattr(custom_ops, "scaled_int8_quant", fake_quant)
++    monkeypatch.setattr(UnquantizedLinearMethod, "apply", _bf16_sentinel(seen))
++
++    out = method.apply(layer, origin)
++    assert calls == [] and len(seen) == 1
++    assert out.dtype == torch.bfloat16
++
++
++def test_floor_decline_outranks_a_wired_twin(monkeypatch) -> None:
++    # AC3: guards decide before capture; a declined batch replays bf16.
++    layer, twin, origin, q, scale = _wired_consumer()
++    method = _twin_method(layer, twin)
++    method._qwen4exp_dense_w8a8_min_m = 512
++    calls, fake_gemm, fake_quant = _gemm_capture()
++    seen: list = []
++    monkeypatch.setattr(custom_ops, "cutlass_scaled_mm", fake_gemm)
++    monkeypatch.setattr(custom_ops, "scaled_int8_quant", fake_quant)
++    monkeypatch.setattr(UnquantizedLinearMethod, "apply", _bf16_sentinel(seen))
++
++    method.apply(layer, origin)
++    assert calls == [] and len(seen) == 1
++
++
++def test_tier_t0_mode_still_quantizes_for_itself(monkeypatch) -> None:
++    layer, twin, origin, q, scale = _wired_consumer()
++    method = _twin_method(layer, twin)
++    method._qwen4exp_dense_w8a8_twin = False
++    calls, fake_gemm, _ = _gemm_capture()
++    quant_seen: list = []
++
++    def fake_quant(x, scale_, azp, symmetric):
++        quant_seen.append(x)
++        return (
++            torch.zeros(x.shape, dtype=torch.int8),
++            torch.ones(x.shape[0], 1, dtype=torch.float32),
++            None,
++        )
++
++    monkeypatch.setattr(custom_ops, "cutlass_scaled_mm", fake_gemm)
++    monkeypatch.setattr(custom_ops, "scaled_int8_quant", fake_quant)
++    method.apply(layer, origin)
++    assert len(quant_seen) == 1
++
++
+ # --- the enable-time wiring walk ---
+ 
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+index be596d711b..5880d83d66 100644
+--- a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
++++ b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+@@ -42,6 +42,7 @@ import torch
+ from vllm import _custom_ops as ops
+ from vllm import envs
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import (
+     LinearBase,
+     UnquantizedLinearMethod,
+@@ -120,6 +121,16 @@ def quantize_weight_per_channel(
+     return quantized.t(), scales.t().contiguous()
+ 
+ 
++def _matched_twin(
++    layer: torch.nn.Module, x: torch.Tensor
++) -> QuantizedActivation | None:
++    """The twin posted for this exact input, or None to keep bf16."""
++    twin = getattr(layer, "_qwen4exp_int8_twin", None)
++    if twin is None or not twin.should_emit():
++        return None
++    return twin.match(x)
++
++
+ class Qwen4ExpDenseW8A8LinearMethod(UnquantizedLinearMethod):
+     """BF16 dense linear that also scores as W8A8 int8 through CUTLASS.
+ 
+@@ -156,6 +167,13 @@ class Qwen4ExpDenseW8A8LinearMethod(UnquantizedLinearMethod):
+             and x.shape[0] >= self._qwen4exp_dense_w8a8_min_m
+             and x.dtype in (torch.bfloat16, torch.float16)
+         ):
++            if self._qwen4exp_dense_w8a8_twin:
++                qa = _matched_twin(layer, x)
++                if qa is None:
++                    return super().apply(layer, x, bias)
++                return ops.cutlass_scaled_mm(
++                    qa.data, cache[0], qa.scale, cache[1], x.dtype
++                )
+             x_q, scale_a, _ = ops.scaled_int8_quant(
+                 x.contiguous(), None, None, symmetric=True
+             )
+-- 
+2.55.0
+
+
+From e59cf85029be62c2673b195c3db55ca4791b54fc Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:41:09 +0100
+Subject: [PATCH 4/5] [Test][Qwen4Exp] Guard env-off identity and the T2 launch
+ budget
+
+Commit 4 of the 0005 arm 1 design, the (d) guard tests: with
+VLLM_QWEN4EXP_DENSE_W8A8 off the enable walk leaves no attribute of the
+twin machinery anywhere on the tree and logs nothing; with the arm on
+but TWIN off (T0, the shipped patch 7/8 behavior) the methods swap but
+no producer or consumer is wired, so the captured graphs and dispatch
+are the ones on record. The AC5-style invariant is checked on CPU at
+the kernel launch boundary: producer to consumer for one claimed GEMM
+is one launch (the mix that already runs) plus the GEMM, with any
+scaled_int8_quant on that path raising; the box census re-reads the
+same count on a profiled boot (AC5).
+---
+ tests/models/qwen4_exp/test_int8_twin.py | 96 ++++++++++++++++++++++++
+ 1 file changed, 96 insertions(+)
+
+diff --git a/tests/models/qwen4_exp/test_int8_twin.py b/tests/models/qwen4_exp/test_int8_twin.py
+index ef4d69afc0..7eda0a2841 100644
+--- a/tests/models/qwen4_exp/test_int8_twin.py
++++ b/tests/models/qwen4_exp/test_int8_twin.py
+@@ -7,6 +7,7 @@ launch boundary, and the twin handle bookkeeping runs on CPU tensors. The
+ kernel numerics tests sit behind a CUDA gate.
+ """
+ 
++import logging
+ import os
+ from types import SimpleNamespace
+ 
+@@ -487,6 +488,101 @@ def test_tier_t0_mode_still_quantizes_for_itself(monkeypatch) -> None:
+     assert len(quant_seen) == 1
+ 
+ 
++# --- env-off == byte-identical guards and the AC5 launch budget ---
++
++
++def _assert_no_twin_state(tree: torch.nn.Module) -> None:
++    banned = (
++        "_int8_twin",
++        "_qwen4exp_int8_twin",
++        "_input_quant_key",
++        "_fused_gdn_gated_rms_norm",
++        "_qwen4exp_dense_w8a8",
++        "_qwen4exp_dense_w8a8",
++    )
++    for name, mod in tree.named_modules():
++        for attr in banned:
++            assert not hasattr(mod, attr), f"{name or '<root>'}.{attr}"
++
++
++def test_env_off_leaves_no_trace_on_the_tree(monkeypatch, caplog) -> None:
++    tree = _fake_block("model", 2, qsa_layer_ids={1})
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8", False, raising=False)
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8_TWIN", True, raising=False)
++    monkeypatch.setattr(dense_w8a8, "LinearBase", object)
++    with caplog.at_level(
++        logging.INFO, logger="vllm.models.qwen4_exp.nvidia.dense_w8a8"
++    ):
++        enable_qwen4exp_dense_w8a8(tree)
++    assert caplog.records == []
++    _assert_no_twin_state(tree)
++
++
++def test_twin_off_arms_the_t0_method_but_wires_nothing(monkeypatch) -> None:
++    tree = _fake_block("model", 1, qsa_layer_ids=set())
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8", True, raising=False)
++    monkeypatch.setattr(envs, "VLLM_QWEN4EXP_DENSE_W8A8_TWIN", False, raising=False)
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False, raising=False)
++    _cuda80(monkeypatch)
++    monkeypatch.setattr(dense_w8a8, "LinearBase", object)
++    enable_qwen4exp_dense_w8a8(tree)
++
++    qkvz = _named(tree, "model.layers.0.linear_attn.in_proj_qkvz")
++    assert type(qkvz.quant_method) is dense_w8a8.Qwen4ExpDenseW8A8LinearMethod
++    assert qkvz.quant_method._qwen4exp_dense_w8a8_twin is False
++    for name, mod in tree.named_modules():
++        for attr in (
++            "_int8_twin",
++            "_qwen4exp_int8_twin",
++            "_input_quant_key",
++            "_fused_gdn_gated_rms_norm",
++        ):
++            assert not hasattr(mod, attr), f"{name or '<root>'}.{attr}"
++
++
++def test_ac5_twin_path_adds_no_launch_at_the_gemm(monkeypatch) -> None:
++    """One kernel writes the activation and its twin; the GEMM adds nothing.
++
++    CPU design of AC1/AC5: the Triton launch boundary is recorded, so the
++    whole producer->consumer edge for one claimed GEMM must show exactly one
++    kernel launch (the mix that runs anyway) and zero quant or copy launches.
++    The box census (AC5) reads the same invariant in the real kernel stream.
++    """
++    monkeypatch.setattr(
++        hc, "current_platform", SimpleNamespace(is_arch_support_pdl=lambda: False)
++    )
++    rec = _KernelRecorder()
++    monkeypatch.setattr(hc, "_hc_gate_mix_kernel", rec)
++    monkeypatch.setattr(hyperconnection, "hc_gate_mix", hc.hc_gate_mix)
++    _sm80(monkeypatch, hyperconnection)
++    seen: dict = {}
++
++    def fake_gemm(a, b, scale_a, scale_b, out_dtype, bias=None):
++        seen["q"], seen["s"] = a, scale_a
++        return torch.zeros(a.shape[0], b.shape[1], dtype=out_dtype)
++
++    def no_quant(*args, **kwargs):
++        raise AssertionError("tier T2 quantized for itself")
++
++    monkeypatch.setattr(custom_ops, "cutlass_scaled_mm", fake_gemm)
++    monkeypatch.setattr(custom_ops, "scaled_int8_quant", no_quant)
++
++    consumer = _linear_stub(prefix="model.layers.0.linear_attn.out_proj", n=16, k=8)
++    twin = Int8Twin(consumer)
++    stub = _mix_stub(twin, torch.randn(5, 32, dtype=torch.bfloat16))
++    block = GatedResidual._up_gate_mix(
++        stub, torch.zeros(5, 4), torch.randn(5, 32, dtype=torch.bfloat16)
++    )
++    assert len(rec.launches) == 1, "bf16 output and twin share the mix launch"
++
++    consumer._qwen4exp_int8_twin = twin
++    method = _twin_method(consumer, None)
++    out = method.apply(consumer, block)
++    assert out.shape == (5, 16)
++    assert len(rec.launches) == 1, "the GEMM consumed the posted twin"
++    assert seen["q"].dtype == torch.int8 and seen["s"].shape == (5, 1)
++
++
+ # --- the enable-time wiring walk ---
+ 
+ 
+-- 
+2.55.0
+
+
+From 79ed7854fd65f240fd4c714036d607f4064292c5 Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:57:37 +0100
+Subject: [PATCH 5/5] [Perf][Qwen4Exp] Keep mypy codes flat across the twin
+ sites
+
+Lint conformance for the T2 files (workflow step, no behavior change):
+hc_gate_mix gets overloads so the bf16-only call keeps returning
+Tensor, the norm-twin factory takes the bound norm callable instead of
+reaching through nn.Module attribute typing, the wiring walk guards its
+producer lookup, and the twin tests cast the module-attribute reads.
+After this commit mypy reports exactly the error codes the base tree
+already reports on dense_w8a8.py and hyperconnection.py (the patch-7
+attribute-stamping sites), and nothing on the new files.
+---
+ tests/models/qwen4_exp/test_dense_w8a8.py  |  1 +
+ tests/models/qwen4_exp/test_int8_twin.py   | 16 +++++++++++-----
+ vllm/models/qwen4_exp/nvidia/dense_w8a8.py | 14 ++++++++++----
+ vllm/models/qwen4_exp/nvidia/ops/hc.py     | 16 ++++++++++++++++
+ 4 files changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/tests/models/qwen4_exp/test_dense_w8a8.py b/tests/models/qwen4_exp/test_dense_w8a8.py
+index 0732b7670b..95fec69c6e 100644
+--- a/tests/models/qwen4_exp/test_dense_w8a8.py
++++ b/tests/models/qwen4_exp/test_dense_w8a8.py
+@@ -455,6 +455,7 @@ def _fake_block(prefix: str, layers: int, qsa_layer_ids: set[int]) -> torch.nn.M
+                 if child is None:
+                     child = torch.nn.Module()
+                     child.quant_method = None
++                    child.norm = lambda x, z: x
+                     owner.add_module(part, child)
+                 owner = child
+             layer = _linear(prefix=f"{prefix}.layers.{i}.{name}", n=n, k=k)
+diff --git a/tests/models/qwen4_exp/test_int8_twin.py b/tests/models/qwen4_exp/test_int8_twin.py
+index 7eda0a2841..5196c61fcf 100644
+--- a/tests/models/qwen4_exp/test_int8_twin.py
++++ b/tests/models/qwen4_exp/test_int8_twin.py
+@@ -10,6 +10,7 @@ kernel numerics tests sit behind a CUDA gate.
+ import logging
+ import os
+ from types import SimpleNamespace
++from typing import cast
+ 
+ import pytest
+ import torch
+@@ -154,7 +155,7 @@ def _mix_stub(twin, gate: torch.Tensor) -> SimpleNamespace:
+     )
+ 
+ 
+-def _up_gate_mix(monkeypatch, twin) -> list:
++def _up_gate_mix(monkeypatch, twin) -> tuple[list, torch.Tensor]:
+     gate = torch.randn(5, 32, dtype=torch.bfloat16)
+     xn = torch.randn(5, 32, dtype=torch.bfloat16)
+     calls: list = []
+@@ -257,7 +258,7 @@ def _gdn_cb_case(monkeypatch, hidden: bool):
+ 
+     monkeypatch.setattr(dense_w8a8, "gdn_gated_rms_norm_int8_twin", fake_kernel)
+     gdn = SimpleNamespace(norm=fake_norm)
+-    cb = dense_w8a8._make_gdn_norm_twin(gdn, twin)
++    cb = dense_w8a8._make_gdn_norm_twin(gdn.norm, twin)
+ 
+     packed = torch.randn(rows, heads * dim + 4, dtype=torch.bfloat16)
+     x = packed[:, : heads * dim].contiguous()
+@@ -354,7 +355,8 @@ class _QuantSentinel(Exception):
+ def _linear_stub(prefix: str, n: int, k: int) -> torch.nn.Module:
+     layer = torch.nn.Module()
+     layer.prefix = prefix
+-    layer.weight = torch.zeros(n, k, dtype=torch.bfloat16)
++    weight = torch.zeros(n, k, dtype=torch.bfloat16)
++    layer.weight = weight
+     layer.bias = None
+     layer._input_quant_key = kInt8DynamicTokenSym
+     return layer
+@@ -378,7 +380,7 @@ def _twin_method(layer: torch.nn.Module, twin: Int8Twin | None):
+     )
+     method._qwen4exp_dense_w8a8_min_m = 1
+     method._qwen4exp_dense_w8a8_twin = True
+-    n, k = layer.weight.shape
++    n, k = cast(torch.Tensor, layer.weight).shape
+     layer._qwen4exp_dense_w8a8 = (
+         torch.zeros(k, n, dtype=torch.int8),
+         torch.ones(1, n, dtype=torch.float32),
+@@ -602,6 +604,10 @@ def _named(tree: torch.nn.Module, dotted: str) -> torch.nn.Module:
+     return module
+ 
+ 
++def _twin_of(module: torch.nn.Module) -> Int8Twin:
++    return cast(Int8Twin, module._qwen4exp_int8_twin)
++
++
+ @pytest.fixture
+ def twin_tree() -> torch.nn.Module:
+     return _fake_block("model", 2, qsa_layer_ids={1})
+@@ -621,7 +627,7 @@ def test_wiring_attaches_each_twin_to_its_producer(monkeypatch, twin_tree) -> No
+         _named(twin_tree, f"{l0}.mlp_hyper_connection")._int8_twin
+     )
+     gdn = _named(twin_tree, f"{l0}.linear_attn")
+-    assert out_proj._qwen4exp_int8_twin.consumer() is out_proj
++    assert _twin_of(out_proj).consumer() is out_proj
+     assert gdn._fused_gdn_gated_rms_norm is not None
+     for layer in (qkvz, out_proj, gate_up):
+         assert get_input_quant_key(layer) == kInt8DynamicTokenSym
+diff --git a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+index 5880d83d66..7445d465f8 100644
+--- a/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
++++ b/vllm/models/qwen4_exp/nvidia/dense_w8a8.py
+@@ -35,6 +35,7 @@ its own, are recorded next to the eligibility table below.
+ """
+ 
+ import re
++from collections.abc import Callable
+ from typing import cast
+ 
+ import torch
+@@ -197,7 +198,7 @@ def _is_eligible(layer: torch.nn.Module) -> bool:
+ 
+ 
+ def _make_gdn_norm_twin(
+-    gdn: torch.nn.Module,
++    gdn_norm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+     twin: Int8Twin,
+ ):
+     """Build the `fused_gdn_gated_rms_norm` callback posting `twin`.
+@@ -224,7 +225,7 @@ def _make_gdn_norm_twin(
+         if not twin.should_emit():
+             x3 = x.view(x.shape[0], num_v_heads, head_v_dim)
+             z3 = z.view(z.shape[0], num_v_heads, head_v_dim)
+-            return gdn.norm(x3, z3).view(x.shape)
++            return gdn_norm(x3, z3).view(x.shape)
+         q = torch.empty_like(x, dtype=torch.int8)
+         scale = torch.empty(x.shape[0], 1, dtype=torch.float32, device=x.device)
+         gdn_gated_rms_norm_int8_twin(
+@@ -256,7 +257,9 @@ def _wire_int8_twins(module: torch.nn.Module, claimed: list[LinearBase]) -> int:
+     armed = 0
+     for child in claimed:
+         found = _twin_producer(getattr(child, "prefix", "") or "")
+-        owner = named.get(found[0]) if found is not None else None
++        if found is None:
++            continue
++        owner = named.get(found[0])
+         if owner is None:
+             continue
+         twin = Int8Twin(child)
+@@ -265,7 +268,10 @@ def _wire_int8_twins(module: torch.nn.Module, claimed: list[LinearBase]) -> int:
+         child._input_quant_key = kInt8DynamicTokenSym
+         child._qwen4exp_int8_twin = twin
+         if found[1] == "gdn":
+-            owner._fused_gdn_gated_rms_norm = _make_gdn_norm_twin(owner, twin)
++            owner._fused_gdn_gated_rms_norm = _make_gdn_norm_twin(
++                cast(Callable[[torch.Tensor, torch.Tensor], torch.Tensor], owner.norm),
++                twin,
++            )
+         else:
+             owner._int8_twin = twin
+         armed += 1
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/hc.py b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+index dc7f892aab..a8f767a118 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """NVIDIA HyperConnection kernels for Qwen4Exp."""
+ 
++from typing import Literal, overload
++
+ import torch
+ 
+ from vllm.model_executor.layers.quantization.utils.int8_utils import round_int8
+@@ -176,6 +178,20 @@ def _hc_gate_mix_kernel(
+     tl.store(y_ptr + row * stride_y + offs_inner, acc, mask)
+ 
+ 
++@overload
++def hc_gate_mix(
++    x: torch.Tensor,
++    gate: torch.Tensor,
++    hc_count: int,
++    emit_int8: Literal[False] = ...,
++) -> torch.Tensor: ...
++@overload
++def hc_gate_mix(
++    x: torch.Tensor,
++    gate: torch.Tensor,
++    hc_count: int,
++    emit_int8: Literal[True],
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+ def hc_gate_mix(
+     x: torch.Tensor,
+     gate: torch.Tensor,
+-- 
+2.55.0
+

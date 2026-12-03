@@ -789,3 +789,95 @@ Recommend abandoning the dense int8 lane at decode, and closing THEORY gap 1, if
 Recommend protocol work before more arms, if R005-A's own spread on plateau cycle ms across six
 same-salt boots exceeds 4%. The arm-1 point prediction is -4.6%, so a 4% control cloud means the
 campaign has no test at any arm count. That outcome is a stop, and the next spec is about the instrument.
+
+## 7. Implementation notes: arm 1 lab tree (added 2026-12-03, CPU only)
+
+Arm 1 built as a lab tree: `/home/gab/test/wt-arm1`, branch `arm1-lab`, base `55caef5ca1`
+(tree `2245512fb5`, matches 3.1), tip `79ed7854fd`, five commits. Exported as
+`0005-arm1-producer-twin.patch` in this directory (verified: `git am` onto `55caef5ca1` in a
+throwaway worktree reproduces the tip tree exactly). Nothing in sections 0 to 6 was edited;
+the pre-registered predictions stand as written. Where this implementation narrows what a
+prediction assumed, that is restated here instead of rewriting section 4.
+
+Paths and line numbers in 1.3's SITES table read on the tree they cite (`bb199515da` at
+`wt-rebase-1202`). On `55caef5ca1` the same code lives at `vllm/models/qwen4_exp/nvidia/`
+(`dense_w8a8.py`, `hyperconnection.py`, `ops/hc.py`, `mtp.py`, `qsa.py`) and
+`vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`; all were found where 1.3 says.
+
+What was built, commit by commit:
+
+| commit | content |
+|---|---|
+| `aa70cd9c3c` | `VLLM_QWEN4EXP_DENSE_W8A8_TWIN` (default off), the producer-site table, the tier T2 claim line, and the 1.1b guard replay as tests (claim counts 39/36/36/33 + MTP 3 unchanged; eligibility guards untouched) |
+| `cc7d29dc1e` | the T2 producers: `hc_gate_mix` EMIT_INT8 mode, the new GDN gated-norm twin kernel `ops/gdn_norm_twin.py` installed through the open `fused_gdn_gated_rms_norm` seam, `Int8Twin` slots, the enable-time wiring walk |
+| `b98a6084fc` | `apply()` reads the twin and scores it with the same `cutlass_scaled_mm` patch 7 uses (the binding exists in this build); a claimed linear never quantizes for itself at T2 |
+| `e59cf85029` | env-off identity guards, T0-mode no-wiring guard, and the AC1/AC5 launch-budget test at the kernel-launch boundary |
+| `79ed7854fd` | mypy-code parity with base on the touched files |
+
+Coverage against 1.1b, the number 4.1b's T2 row silently assumed:
+
+* Wired producers, 132 of the 144 target claimed GEMMs and 2 of the MTP 3: `in_proj_qkvz`
+  36 and `qkv_proj` 12 from the attention `hc_gate_mix`; `gate_up_proj` 48 from the MLP
+  `hc_gate_mix`; `out_proj` 36 from the gated norm. Added launches: 0 (the twins ride
+  launches that run anyway; the bf16 output is written unchanged and the int8 twin is a
+  second store from the same program, per 1.3's "second output pointer").
+* Fell out under the AC rule, 13 of 147 (8.8%, far below the one-third collapse rule): the
+  QSA `o_proj` (12 target layers) and the MTP `o_proj`. Their input is written by
+  `qsa_sparse_paged_attention`, a split-K Triton kernel tiling per (token, head); a
+  per-token row amax spans programs, so emitting its twin would need an added pass or
+  launch. These GEMMs keep their bf16 dispatch, and per 1.3 no quant moves into them.
+* Claimable dense family: 5.664 GB minus 12 x 31.50 MB = 5.286 GB per real call, 93.3% of
+  the 1.1b model. Restated with this tree's coverage, 4.2's arm 1 row reads dw = -1.89 ms
+  (-4.3%) instead of -2.03 ms (-4.6%) at r = 1.4, and the c1 step effect is -7.1% instead
+  of -7.6%. The predictions in 4.1b and 4.2 are not edited; the campaign reads every number
+  from arm 0's output per 3.2 anyway, and arm 0 prices exactly these shapes.
+* The MTP draft layer is QSA-type (`mtp.py` builds `Qwen4ExpDecoderLayer` with
+  `layer_type="qwen_sparse_attention"`), which is why its triple arms 2 of 3. The 1.1b
+  accounting caution about the draft's 0.181 GB stays unresolved on purpose; arm 0 settles
+  it as 1.1b says.
+
+Mechanism notes:
+
+* Twins travel by `Int8Twin` slots wired at enable time by layer prefix, not through forward
+  arguments. Reason: the shared-expert `gate_up_proj` runs inside the FusedMoE module's
+  shared-expert call, so a QA argument cannot reach it without touching generic fused-MoE
+  code. The slot pins the producer's bf16 buffer and matches the consumer's input by
+  (address, rows, K), so a stale or foreign tensor can never be consumed, and every
+  declining path (floor, bias, 3-D, hidden key, an input that arrived through a copy)
+  falls to the untouched bf16 GEMM (AC3, AC4). Under CUDA graph capture the slot holds the
+  capture-time buffers, which replay rewrites in place; this is the same lifetime the tree's
+  `weak_ref()` comment assumes.
+* The gated-norm twin quantizes from the bf16-rounded row, matching what
+  `scaled_int8_quant` consumes at T0; `hc_gate_mix` does the same. Both use the
+  `per_token_quant_int8` scale convention (absmax/127, floor 1e-10).
+* Enabling the twin callback only on claimed `out_proj`s means env-off and unclaimed layers
+  keep the exact `RMSNormGated` call of today; env-off leaves no attribute of this machinery
+  anywhere (guarded by tests).
+* Configs where the arm degrades to bf16 rather than T0: HC sequence-parallel gathers,
+  MoE sequence-parallel chunking, LoRA (hides the key), batch-invariant (whole arm off, as
+  before). The campaign's boot config (PP=4, TP=1, no SP, no LoRA) hits none of them; G1
+  should read the wired counts anyway.
+* QSA `o_proj` and the other kept-bf16 claims still get their int8 weight cache built
+  (claim-count invariance beats saving ~190 MB; revisit only if the pool move reads oddly).
+
+For the upcoming boots: R005-A is unaffected (carrier tip unchanged). Arm 1 candidate boots
+take three env lines: `VLLM_QWEN4EXP_DENSE_W8A8=1`, `VLLM_QWEN4EXP_DENSE_W8A8_MIN_M=1`, and
+the new `VLLM_QWEN4EXP_DENSE_W8A8_TWIN=1`; the `quant_env_lines` read must cover all three,
+and the boot log now carries a second grep line, `tier T2: producer-emitted twins wired for
+X of Y`, where X = Y minus the rank's QSA-layer count (the QSA placement per rank is what
+the first readout settles; the four ranks must sum to 12 unproduced and the draft line
+reads "2 of 3"). Arm 0 gains two measurements beyond the GEMM
+ratio table: `hc_gate_mix` emit-mode versus plain at the served row classes, and the fused
+gated norm with twin versus today's `RMSNormGated` op, because those replace running
+kernels and any delta is new to the model's overhead term.
+
+CPU evidence behind this tree: the new `tests/models/qwen4_exp/test_int8_twin.py` (26 CPU
+tests, 2 GPU opt-in) and the extended `test_dense_w8a8.py` (46 tests) pass. The parity run
+(`tests/models/qwen4_exp` + `tests/v1/core` + `tests/v1/spec_decode`, CPU env, base vs
+arm1-lab): base 14 failed / 1732 passed / 485 skipped / 7 errors, arm 15 / 1775 / 487 / 7.
+The only failure-set difference is one parameter of
+`tests/v1/spec_decode/test_mtp.py::test_glm_mtp_feeds_back_final_normed_hidden`, a known
+order-dependent flaky family: on the base tree the same three parameters fail when that
+file runs alone, and the parameter that fails moves between runs. ruff is clean on every
+touched file; mypy on the touched files reports only the error codes the base tree already
+reports on them, and nothing on the new files.
