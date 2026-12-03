@@ -5965,3 +5965,15 @@ behavior arrives only with the dev86 wheel.
 HARD GATES for the next cert, unchanged: 'PP transport: NCCL' literal, groups
 (3232,3232,3232,3232,8,3232) literal, pool 5,340,298, hop claim 1 with guard 0,
 vocab 49508, LPT 2048, needles 9/9.
+
+## dev95 certified on the container; self-restart machinery proven; n7 band raised, window watch opened (2026-12-03)
+
+Battery on bb199515da (dev95) in the qwen38-fn container, single-tenant, in-call gates, bg 0 in all measured cells (-r2 logs):
+- needles 9/9; grown observation healthy (13-14 tok recompute on ~64k prompts).
+- window MEAN 4.941 (4.978/4.946/4.899). Two dev95 runs now sit under the 4.986-5.000 band; 94e09ea83c + 44693d5111 (QSA side-cache/draft metadata) plausibly shave tau ~0.05. Gate 4.90 holds; one trial below 4.90 is recorded raw. WATCH: next cycle compares tau again; consider band 4.89-5.00 if the third run confirms.
+- cold (180602): in-rate 13,725 / TTFT 66.9 / sust 207 / acc 4.90 / match 100 / preempts 0. In-band, top edge of the series (host-era best 13.7k class).
+- n7 (167107/167108): sust 921 and 905, median 913 ABOVE the 737-880 band on both draws with bg 0; in-rate 14,910/16,926, acc 4.88/4.80, match 100 both. Verdict: stale band, not defect (decode AND prefill both faster). NEW BAND: n7 sust 880-935 (median ~913); in-rate spread widened to 14.7-16.9k; 2-draw median rule unchanged.
+- Incident worth keeping: the first (aborted) attempt read cold 10,281 / 91.0 s / acc 3.37 - nearly the exact signature of the missing-9728 boot. Cause: orchestrator and a dispatched agent's own chat turns landing inside the fill (this endpoint serves the agents). With conc 1 and one 9728 chunk budget, chat prefills directly steal from the measured stream. Rule adopted: while any cell runs, NO agent runs; kill and fully restart rather than redrawing a suspect run.
+Tooling proven the same night (container ops, not a series change): deploy promotes on success (dev95 real deploy, healthy 280 s), rollback restores on failure (drills: broken-import tree detected at t=120 s; ROLLED-BACK-OK healthy 180 s x2). One bug fixed in the stack CLI: rollback restart was refused by the systemd start-limit burned by the failed boots - restart_unit now reset-failed before start (bin/qwen38-fn, backups .bak-20261203/.bak2-20261203).
+CERT: dev95 PASSES v2.2. Production unchanged: container qwen38-fn @ 10.0.3.245:8000.
+Logs: logs/smoke-container/{needles,window,grown,cold-180602,n7}-r2*, clocks-* (drills), deploy-20261203.log, rollback-drill{,2,3}-20261203.log, failed-20261203T00*.log.
