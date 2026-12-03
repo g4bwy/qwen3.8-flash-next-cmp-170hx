@@ -72,6 +72,11 @@ This endpoint serves the reasoning of every agent working on it. Consequences:
    waiting==0 held in-call; snapshots counters + bootmark; `BOOTMARK-SAME=no` means
    the endpoint restarted under you: kill the battery), fresh salts (never reuse,
    keep bases >100 above the 24 h max), bg must read 0 in every recorded cell.
+   n7 sustained rule (0004 session 1): `--decode 1024` gives an 8-15 s all-decode
+   plateau and `sust agg` (best-three 0.5 s samples) drifts ~10% between identical
+   controls - use `--decode 4096` for n7 timing cells, or judge on `win avg` /
+   accept_window; two same-session shipped controls must agree within 2% before any
+   arm's timing is trusted, else the session is a re-anchor, not an experiment.
    `bench.py tel=` reports the machine running bench.py, not the DUT, when run
    remotely - do not compare across setups. Chat traffic inside a fill mimics the
    missing-9728 prefill signature (~10.2k/91s): contamination looks like
