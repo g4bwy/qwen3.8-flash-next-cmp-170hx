@@ -300,3 +300,7 @@ pool delta. MTP-4 anchors from dev95: cold sustained 207, n7 median 913, window
 (1+4) and the capture lattice match MTP-4 exactly; run d=8 separately and expect
 the lattice to differ. Roughly 15 minutes per cell pair, which fits the no-90-min
 rule; a full battery only if the first draw is promising.
+
+## VERDICT 2026-12-03: NOT SHIPPED
+
+Boots and is correct under PP=4 (patch proven), but loses everywhere else: -21.7% cold prefill (eager draft), -12.6% decode, KV pool -54% (sliding-window groups), and tau collapses to 2.4-2.9 on chat/agent content vs 4.85+ for MTP-4. Full numbers: benchmark/results.md 2026-12-03 entry. Lab branch dflash2-lab tip dd46c77689 (tree 964fd87bd9) and container ref dflash-lab retained for revisits; production verified back on MTP bb199515da.
