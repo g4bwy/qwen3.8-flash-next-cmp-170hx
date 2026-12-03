@@ -77,6 +77,15 @@ This endpoint serves the reasoning of every agent working on it. Consequences:
    controls - use `--decode 4096` for n7 timing cells, or judge on `win avg` /
    accept_window; two same-session shipped controls must agree within 2% before any
    arm's timing is trusted, else the session is a re-anchor, not an experiment.
+   n7 column rule (0004 session 4, four shipped boots of one tree in one night): the
+   2% pair gate is unreachable on any decode-rate column at this shape. Spread was
+   20.7% on wall per emitted token, 19.5% `sust agg`, 14.8% `win avg`, 7.1% plateau
+   cycle ms, against 4.9% `wall`, 4.9% in-rate and 0.49% TTFT, because tokens per
+   cycle follow the draft acceptance of the salt (corr with ms/token -0.82). Judge a
+   decode-cadence arm on plateau cycle ms with `tok/cycle` printed beside it, and read
+   it against the control draw whose `tok/cycle` matches, or against the same salt on
+   another boot. One draw resolves nothing below ~7%. Cross-night medians of the same
+   column (1.227, 1.363, 1.365 ms/token) track that night's lottery, not the box.
    `bench.py tel=` reports the machine running bench.py, not the DUT, when run
    remotely - do not compare across setups. Chat traffic inside a fill mimics the
    missing-9728 prefill signature (~10.2k/91s): contamination looks like

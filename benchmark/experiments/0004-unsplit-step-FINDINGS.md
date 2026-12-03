@@ -911,3 +911,277 @@ fire 1, `accwin-{S1,S2,S3,S5}.log`, `needles-S3.log`, `drains-167323.log`, `sess
 Local, `logs/smoke-container/session3/`: the box directory, `rows-s5.tsv`, `run2-*` for the second
 fire, and `probe-dumps-session2-b4-not-s4/` holding the four session-2 B4 dumps that were still in
 the box `/tmp`, named so no later reader takes them for S4 data.
+
+## Session 4 (2026-12-03): arm D1 left the loop alone, and the target column is not content-free
+
+Runner: `0004-session4.sh` (box-resident, OPS-AGENT THE RULE 5). One fire, 18:57:35 to 20:06:02 UTC,
+exit 0, 68 min 27 s, seven boots. Production ends on `bb199515da`, health 200, no drop-in, no CUPTI
+window anywhere. Arm C stayed shut: `boot_check` reads `VLLM_PP_PHASE_ALIGN` out of
+`/proc/<MainPID>/environ` on every boot and `gate` fails the boot if it appears, and it read 0 on all
+seven (`align_env_lines=0`). The T5 boot proves the separation the brief asked for: probe ACTIVE line
+1, `probe_env_lines=1`, `align_env_lines=0`.
+
+### 0. Arm trees
+
+| tree | commit | tree hash | built on | used by |
+|---|---|---|---|---|
+| shipped | `bb199515da` | `c76a5004b9` | `wt-rebase-1202` | T1, T2, T3, T6, restore |
+| `unsplit-lab` (counter) | `55caef5ca1` | `2245512fb5` | shipped | parent of `armD1-lab` |
+| `armD1-lab` (counter + D1) | `447e106941665b941b8ddd1f809b5791d76fd70f` | `7d1a55146b2ebf23d253a56dc87c8e5ef2edb461` | `unsplit-lab` | T4 |
+| `armC-probe-lab` (align + counter + probe) | `932c00e1a3` | `08df253ab8` | carrier, never armed | parent of `probe-census-lab` |
+| `probe-census-lab` (that, + `DUMP_EVERY` 16) | `32bad2c0d5fd273fd9f572f54f540674828a55e9` | `7bcea80ed29bb77f754f50b4a9f7e829f8c5e591` | `armC-probe-lab` | T5 |
+
+Worktrees `/home/gab/test/wt-armd1` and `/home/gab/test/wt-probecensus`, artifacts linked with
+`vllm-link-artifacts` (1987 links, `--check` clean on both). Bundles are thin: `armD1-lab --not
+55caef5ca1` is 2.6 KB, `probe-census-lab --not 932c00e1a3` is 8.2 KB, and `fetch_bundle` confirmed
+head and tree on the box before the first deploy.
+
+D1 is the extra term in the condition at `vllm/v1/engine/core.py:1944-1949` (the shipped one line is
+`:1943-1944`): `time.sleep(0.001)` now also requires `not self.batch_queue`. No env gate, because the
+condition is strictly narrower than the shipped one. The reason it is safe is in the same loop: a step
+that left a batch in the queue either schedules into a free slot or blocks on the oldest batch future,
+and that block gives up the GIL, so the sleep only earns its keep when nothing is in flight. Engine
+sleeps are not counted anywhere, so the CPU cases stand in for that instrument: 10 passed in
+`tests/v1/engine/test_batch_queue_pp_admission.py` (4 upstream plus 6 new), and the in-flight case
+fails on the unpatched tree, which is what pins the change. `probe-census-lab` is one constant,
+`DUMP_EVERY` 64 to 16 at `moe_union_probe.py:64`, plus a test that drives 16 accepted drains through
+the real `on_step` cadence and asserts the dump file exists. 69 passed there. ruff check and format
+clean on both trees.
+
+### 1. Session validity: VOID for timing, and the target column is the reason
+
+Four shipped boots, one draw each, spread of each column across those four:
+
+| column | values | median | spread |
+|---|---|---:|---:|
+| TTFT s | 264.0, 264.3, 265.0, 265.3 | 264.65 | 0.49% |
+| wall s | 346.9, 362.0, 363.3, 363.8 | 362.65 | 4.66% |
+| in tok/s | 12,700, 12,722, 12,769, 13,322 | 12,746 | 4.88% |
+| cycle ms | 42.23, 42.58, 44.85, 45.34 | 43.72 | 7.11% |
+| win avg | 53.8, 54.7, 56.3, 62.0 | 55.5 | 14.77% |
+| acc len | 4.14, 4.23, 4.49, 4.96 | 4.36 | 18.81% |
+| sust agg | 709, 753, 817, 862 | 785 | 19.49% |
+| ms per emitted token | 1.207, 1.325, 1.404, 1.490 | 1.365 | 20.74% |
+
+Pair-wise on the target column: T1-T2 9.32%, T1-T3 11.72%, T1-T6 5.79%, T2-T3 20.99%, T2-T6 15.09%,
+T3-T6 5.94%. Three inside 2% was not reachable. The session is `SESSION-VOID-FOR-TIMING` and the
+`D1-VERDICT` line is a read, not a verdict, because the script refuses to pass an arm while the cloud
+is open (that guard is session 4's own addition, made after the fire).
+
+The premise carried over from session 3 is wrong. Wall per emitted token is not content-free. It is
+the plateau cycle wall over the tokens that cycle emits, and the denominator is 7 streams times the
+draft acceptance of the prompt the salt drew: `corr(acc, ms_per_tok) = -0.819` across the four shipped
+boots, against `corr(acc, cycle_ms) = -0.557`. Session 3 reached the opposite conclusion because it
+compared ms/tok against `sust agg`, which moved more, not because ms/tok was steady. Today it is the
+least steady column in the table.
+
+### 2. Rows
+
+n7 at `--ctx 1000000 --fills 67 --concurrency 7 --decode 4096`, one draw per boot, plus the cold c1 on
+the census boot. `dzero` and `dforwards` are whole-cell counter deltas, so `calls/s` here is the
+whole-cell rate and only exists on the two counter boots. The plateau columns come from the fastest
+qualifying 5 s sample of the pool csv, and `cycle ms` is 4000 over the dispatched-call rate where the
+counter lives and 2000 over the forward rate where it does not.
+
+| boot | tree | salt | wall s | in tok/s | TTFT s | win avg | sust | acc | accwin | match | preempt | dzero | dforwards | plateau gen | fwd/s | noop/s | calls/s | noop share | cycle ms | tok/cycle | ms per emitted token |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| T1 | control | 167330 | 362.0 | 12,769 | 265.3 | 56.3 | 817 | 4.23 | 4.45 | 98 | 0 | absent | 2715 | 754.5 | 47.0 | absent | absent | absent | 42.58 | 32.1 | 1.325 |
+| T2 | control | 167331 | 346.9 | 13,322 | 264.0 | 62.0 | 862 | 4.96 | 4.99 | 100 | 0 | absent | 1752 | 828.8 | 47.4 | absent | absent | absent | 42.23 | 35.0 | 1.207 |
+| T3 | control | 167332 | 363.8 | 12,700 | 264.3 | 53.8 | 709 | 4.14 | 4.37 | 87 | 0 | absent | 2295 | 671.0 | 44.1 | absent | absent | absent | 45.34 | 30.4 | 1.490 |
+| T4 | arm D1 | 167333 | 348.0 | 13,281 | 264.6 | 61.6 | 853 | 4.94 | 4.97 | 100 | 0 | 1670 | 1780 | 814.4 | 46.5 | 46.5 | 93.1 | 0.500 | 42.98 | 35.0 | 1.228 |
+| T5 | census | 167334 | 349.9 | 13,208 | 264.9 | 59.7 | 819 | 4.92 | 4.95 | 97 | 0 | 1674 | 1768 | 776.4 | 45.3 | 45.3 | 90.6 | 0.500 | 44.16 | 34.3 | 1.288 |
+| T5-c1 | census, cold | 180812 | 88.0 | 11,194 | 67.5 | 199.5 | 211 | 4.96 | 4.96 | 100 | 0 | 2478 | 827 | 202.9 | 40.6 | 121.8 | 162.3 | 0.750 | 24.64 | 5.0 | 4.929 |
+| T6 | control | 167335 | 363.3 | 12,722 | 265.0 | 54.7 | 753 | 4.49 | 4.64 | 90 | 0 | absent | 2291 | 712.3 | 44.6 | absent | absent | absent | 44.85 | 31.9 | 1.404 |
+
+Every n7 cell emitted 28,673 tokens (7 streams to their 4096-token cap), so `wall` is already a
+work-normalized number, and it moved 4.66% across four identical trees. All seven boots read
+`max_num_batched_tokens': 9728`, `Setting attention block size to 3232`, `kv cache group sizes (3232,
+3232, 3232, 3232, 8, 3232)`, `speculative_config=SpeculativeConfig(method='mtp'`, `error_lines=0`,
+`traceback_lines=0`, `health_http=200`, deploy 185 to 189 s. Pool 5,340,298 on all six shipped and
+counter boots (the D1 patch costs no memory) and 5,337,313 on the probe boot, the known 0.056% probe
+cost. The cold c1 on T5 sits in the cert band: TTFT 67.5 s against 66.9 to 67.7, match 100, acc 4.96.
+
+### 3. The census: U(25) and U(10) measured, and the locality ladder closed
+
+`DUMP_EVERY=16` fired four times per rank inside the n7 cell, so `/tmp/moe-union-rank*.json` held this
+boot's matrix rather than session 2's: cleared at 19:42:49 (`DUMPS-CLEARED-T5 remaining=0`), collected
+after the n7 cell at 19:48:45 and after the c1 cell at 19:50:33, and `DUMPS-READY-T5 fresh_dumps=4 of 4
+ranks`. The exit dump on the restore carries 112 accepted drains per rank, 0 rejected, 0 dropped.
+`vllm-pp-trace-analyze probe --experts 512 --topk 10 --join` reads it, with the log lines split by cell
+so a class is not attributed to the wrong shape. 412 drain lines over 4 ranks.
+
+| class | streams | drains | U per layer mean | p50 | p90 | min | max | random | ratio |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| rows=5 (c1 cell) | 1 | 104 | 40.27 | 41.3 | 44.1 | 28.5 | 45.8 | 48.1 | 0.84 |
+| rows=5 (n7 cell) | 1 | 12 | 41.37 | 42.2 | 43.3 | 36.8 | 44.7 | 48.1 | 0.86 |
+| rows=10 | 2 | 100 | 57.84 | 57.5 | 69.6 | 44.2 | 74.9 | 91.7 | 0.63 |
+| rows=25 | 5 | 100 | 110.40 | 108.2 | 134.8 | 76.7 | 144.4 | 199.3 | 0.55 |
+| rows=35 (session 3, merged) | 7 | 100 | 122.07 | 117.0 | 158.5 | 84.6 | 163.0 | 253.7 | 0.481 |
+| rows=9728 (prefill chunk) | fill | 36 | 447.51 | 479.8 | 489.4 | 403.8 | 490.5 | 512.0 | 0.87 |
+
+The two decode classes the 0002 census named are now on the record at the shipped cadence: 100 drains
+each, no rejections, and the split is confirmed the other way as well, since `noop_share` reads 0.500
+on T5 with `rows=25` and `rows=10` present in equal numbers. The padding-clamp table is clean for every
+decode class (expert 0 reads 0.86x to 1.24x the uniform expectation, expert 511 up to 1.59x, all under
+the 2x flag), so no class here is inflated by a `-1` padding pile-up. The prefill classes above 2048
+rows are where expert 0 goes SUSPECT (2.1x to 2.3x), which is a routing fact about big chunks and not
+a defect in the decode numbers.
+
+Put the measured union into the SPEC 1.6 model, per cycle:
+
+| quantity | split (shipped cadence) | merged (session 3) |
+|---|---:|---:|
+| real calls F per cycle | 2 | 1 |
+| sum U over the real calls | 168.24 (110.40 + 57.84) | 122.07 |
+| B = F x 9.668 + 1.830 x 7 + 0.23596 x sum U | 71.85 GB | 51.28 GB |
+| measured w | 42.23 to 45.34 ms | 46.05 to 47.84 ms |
+
+With U(25) measured instead of carried at SPEC 1.6's 79.2, the split's byte term is 71.85 GB rather
+than the 66.9 GB session 2 computed, and the merge's prize is 28.6% of the bytes per cycle rather than
+the 23% session 3 reported. Session 3 also measured what that 20.6 GB buys: nothing, the merged wall
+came in 1.4 to 3.2 ms higher. So the byte side stays closed, now with every union term measured.
+
+### 4. Arm D1: the loop kept its cadence and the wall kept its band
+
+The script printed `improve=7.32%` against the control median 1.325, then the void guard reclassified
+it. Three independent reads say the patch did nothing to the wall:
+
+1. Content-matched comparison. T2 and T4 are the only pair in the night with the same `tok/cycle`
+   (35.0 both), which is the content match that the target column needs. T4 reads 1.228 ms/token and
+   42.98 ms per cycle, T2 reads 1.207 and 42.23, so D1 is 1.8% worse on a matched draw. The apparent
+   7% win is the lottery: T4 drew acc 4.94 while the control median sat on two low draws at 4.23 and
+   4.14.
+2. The pacing instrument. Session 2's counter boot B4 read 43.04 ms per cycle at 92.94 calls/s
+   (46.47 forwards plus 46.47 empties) with the sleep in place. T4 reads 42.98 ms at 93.1 calls/s with
+   the sleep skipped on in-flight steps. Dispatched calls per second is the direct measure of how fast
+   the engine loop can turn, and it did not move by more than 0.2%.
+3. The census. `noop_share` 0.500 on T4, exactly as on every unpatched counter boot, so the cadence
+   and the empty-call structure are untouched, as intended.
+
+SPEC 2 arm D predicted `e = 5.15 -> 2.0-3.5 ms` with a wall saving of `2 x (5.15 - e) x h`, and gave
+the alternative answer `h=0: nothing`. The measurement is that branch. The prize was bounded at 2.9 ms
+per cycle by session 1 3 and the loop has more slack than that: a 43 ms cycle is four dispatches 10.7
+ms apart (session 1 1.5, rank 0 p50 1.46 ms after a no-op), so a 1 ms yield inside a 10.7 ms slot is
+absorbed by the pipeline rather than added to the wall. One limit on this claim: the patch is not
+instrumented, so these reads prove the wall and the call rate did not change, and they do not count how
+many sleeps were actually skipped. Session 1 1.2 says the worker spends 0.070 ms of host time inside
+an empty call anyway, so the loop is idle in that slot whether it sleeps or not, and a sleep counter is
+the cheap way to close that last step if anyone ever revisits D.
+
+D1 is dead as a lever. It is also harmless, which matters for the tree it sits on: needles 9/9,
+match 100, acc 4.94, preempt 0, pool unchanged, no ERROR line.
+
+### 5. Correctness gates on the two experiment boots
+
+| gate | read | verdict |
+|---|---|---|
+| needles on the D1 boot, 9 serial plus a concurrent round | ok=9, bad=0, cold baseline 3/3, VERDICT pass, exit 0 | PASS |
+| accept_window on the D1 boot | 3 trials, all `sampling raced the stream (snap missing)`, no MEAN | instrument miss, see 7.2 |
+| accept_window on the census boot | MEAN 4.998 n=3 | PASS, the band holds with the probe on |
+| cold c1 on the census boot | match 100, acc 4.96, TTFT 67.5 s, preempt 0, bg 0, usage peak under the gate | PASS |
+| cadence on both counter boots | noop share 0.500 (n7), 0.750 (c1), drain classes 25 and 10 present | PASS, shipped structure intact |
+| ring and engine health | 7 boots, 0 ERROR, 0 Traceback, bootmark identical inside every cell, no engine death | PASS |
+| align isolation | `align_env_lines=0` on all seven boots, drop-in written with the probe variable only | PASS, arm C stayed shut |
+| probe dump existence | 4 of 4 ranks fresh inside the boot, twice | PASS, the session-3 failure is gone |
+
+### 6. Protocol note: what the n7 primary timing column should be
+
+The session brief asked for a note proposing wall per emitted token as the protocol's primary n7
+number. Today's evidence rejects the proposal, and the alternative that survives is short.
+
+1. Do not gate on ms per emitted token. It is the cycle wall divided by 7 times the acceptance of the
+   draw, so it carries content in its denominator with `r = -0.819`, and four identical shipped trees
+   spanned 20.74% of it in one night. Any 2% arm effect is inside that.
+2. Median-of-3 is not a fix either. The medians of the last three nights are 1.227 (session 2, all
+   boots acc 4.96), 1.363 (session 3) and 1.365 (session 4), so the level is a property of the salt
+   family that night rather than of the box. Comparing an arm against another night's median is a
+   category error.
+3. Gate n7 timing on the plateau cycle wall, and print `tok/cycle` beside it. Cycle ms spans 7.11%
+   today, roughly half the target column, and `tok/cycle` states in one number whether two boots are
+   comparable at all. When `tok/cycle` matches (T2 and T4 both 35.0) the comparison is meaningful, and
+   that is the pair to read.
+4. A single draw supports nothing finer than about 7%. Below that, the choices are the 2-forwards
+   prefill-free columns (TTFT at 0.49%, in-rate at 4.88%, wall at 4.66%, all of which include prefill)
+   or more boots. Three controls per night is the current law and it is still not enough to resolve 2%.
+   The cheapest change with the biggest effect is to run the same salt on the control and the arm on
+   separate boots, which cancels the draw and leaves the machine, and to add a fourth and fifth control
+   only when an arm lands inside 5%.
+5. Session 3's `--decode 4096` rule stands, and the `sust agg` warning stands with it. Today's sust
+   cloud is 19.49% wide on identical trees, the widest column after the target.
+
+### 7. Measurement failures of this session
+
+1. The target column was chosen on a false premise. Session 3 wrote "content-free" after comparing it
+   against a worse column. Section 1 measures it, and section 6 replaces it.
+2. `accept_window` on the T4 boot missed its counter window on all three trials (`snap missing`, the
+   race the November fix was supposed to absorb), so the D1 boot has no standalone acceptance-window
+   read. The in-cell `accwin` column of that boot says 4.97, in band, and the census boot's standalone
+   run says 4.998, so nothing in the verdict depends on the miss. The retry budget is the suspect, not
+   the tree, since the same tool passed on the next boot.
+3. `plateau_read` takes the fastest qualifying 5 s sample, which is a max order statistic over about 60
+   samples per cell. `0004-session4-analyze.py` integrates the whole qualifying window instead, and the
+   control cloud only narrows from 20.79% to 18.97%, so the estimator is not what is wrong and the
+   sample choice can stay. Worth knowing before anyone proposes window widening as the fix.
+4. The census verdict had no shape argument, so the cold c1 leg printed `CENSUS-T5-c1 rc=1: cadence
+   merged on a boot that must keep the split`. One stream is 3 empties in every 4 calls, so 0.750 is
+   what a c1 null must read, and session 3's S3 c1 row read the same. `census` now takes the shape and
+   reports `ONE-STREAM-AS-EXPECTED` for c1. No data was lost.
+5. `d1_verdict` compared against a median of a cloud that had already failed its gate and printed
+   `target:PASS`. The function now refuses with `no arm can pass this night` when `VOID_TIMING=1`, and
+   the drift gate reads the adverse direction only, so a genuine improvement in cycle ms can no longer
+   fail a "nothing else worse than 3%" clause. Both are covered in `--cellstub`, which now also runs the
+   c1 leg, the dump freshness path, and three fake boot files through `gate` (align leak, probe boot,
+   probe-line-without-env).
+
+### 8. Verdicts, and where the decision tree stands
+
+1. Arm D1: NOT a candidate, dead as a wall lever, harmless as a patch. SPEC 4's `D: standalone +3%?
+   no -> D only if C needs it` resolves to the terminal branch, since C is closed and does not need it.
+   The `h=0` outcome of SPEC 2 arm D is measured rather than assumed.
+2. U(25) = 110.40 and U(10) = 57.84 are on the record at the shipped cadence, which closes SPEC 1.6's
+   last two guessed terms. The union ladder reads 0.84, 0.86, 0.63, 0.55, 0.481 at 5, 5, 10, 25, 35
+   rows against uniform random.
+3. Expert-affinity batching is answered from the measurement, and it is dead for this wall. Grouping by
+   affinity is a byte lever: it lowers sum U. Session 3 removed 20.6 GB per cycle by construction, the
+   largest union cut available at C7, and the wall rose. Nothing smaller than that cut can pay. The
+   locality is real (a 25-row call reads 55% of what uniform routing would) and it is already spent.
+4. SPEC 4's tree has one box option left, arm B at C11, which claims a concurrency ceiling rather than
+   a cadence win. Its own gate (11 resident with preempt 0) is a boot-and-admission test that survives
+   the acceptance lottery, because it is a count and not a rate.
+5. Cross-night number of record for the decode cadence: 42.23 to 45.34 ms per cycle, `tok/cycle`
+   30.4 to 35.0, no-op share 0.500, 93 calls/s at C7.
+
+### 9. Next session
+
+Two ways to spend night 5, and the data favors the second.
+
+1. Arm B, C11 leg only. Deploy the shipped tree with `--max-num-seqs 12` plus the 55 capture size, run
+   one C11 cell at `--fills 40`, and read the resident count and preempts. Census and pool gates first.
+   Budget 70 box-minutes. Do not expect a timing number out of it, section 6 says a single draw resolves
+   nothing below 7%.
+2. Campaign closure. Sessions 1 to 4 have measured every term of SPEC 1.6 except `g` and `phi`, killed A,
+   C and D, closed the byte side and the affinity side, and produced a cadence band for the decode wall.
+   A closure memo would carry: the empty slot is not the prize (0.07 ms of host work, 1 ms of sleep that
+   the pipeline absorbs), the second real call per cycle is where the overlap lives, and the remaining
+   unknown is the concurrency term at C11, which is arm B and is a different claim.
+
+If night 5 runs arm B and its C11 count fails, the campaign closes on the same evidence with one more
+branch measured, and the recommendation is the memo.
+
+### 10. Artifacts
+
+Box, `/home/vllm/stacks/qwen38-fn/`: `logs/session4/` (`STATUS.log`, `pre.txt`,
+`deploy-{T1..T6,restore}.log`, `boot-{T1..T6,restore}.txt`, `selftest-boot.txt`,
+`n7-{167330..167335}.log`, `c1-180812.log`, `cell-*.json`, `pool-*.csv` with the 5 s counters,
+`rows.tsv`, `accwin-{T4,T5}.log`, `needles-T4.log`, `drains-{167334,180812}.log`,
+`probe-dumps-{pre-T5,T5-167334,T5-c1-180812,restore-exit}/`, `session4.tgz`), plus
+`logs/session4-driver.log` with `.pid` and `.rc`. Script and analyzer:
+`benchmark-run/0004-session4.sh`, `benchmark-run/0004-session4-analyze.py`, modes `--selftest`,
+`--cellstub`, `--boots <list of T1,T2,T3,T4,T5,restore,T6>`.
+
+Local, `logs/smoke-container/session4/`: the box directory, plus `drains-t5-combined.log` (the two
+cells' MOE-UNION lines in boot order, which is the input the index join needs), `probe-t5.txt` and
+`probe-t5.json` (`vllm-pp-trace-analyze probe --experts 512 --topk 10 --join --since 19:42:00`).
+Lab trees `/home/gab/test/wt-armd1` (`armD1-lab`) and `/home/gab/test/wt-probecensus`
+(`probe-census-lab`), bundles `/tmp/0004-armd1-lab.bundle` and `/tmp/0004-probe-census-lab.bundle` on
+both hosts.

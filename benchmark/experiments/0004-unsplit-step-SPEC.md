@@ -103,6 +103,11 @@ cycle is B = 51.3 GB rather than 41.4-44.2, and its wall measured 46.05-47.84 ms
 at 42.02-46.04 ms. w did not follow B. At C7 the cycle wall is not set by bytes per cycle, so no
 byte-cut lever pays there; see FINDINGS session 3 4.
 
+Every term is measured now (0004 session 4 census boot, shipped cadence, 100 drains per class):
+U(25) = 110.40 and U(10) = 57.84, so the split is B = 71.85 GB per cycle and the merge's prize is
+28.6% of those bytes rather than the 34 to 38% first modeled. The locality ladder against uniform
+random reads 0.84 at 5 rows, 0.63 at 10, 0.55 at 25 and 0.481 at 35. See FINDINGS session 4 3.
+
 ## 2. Arms
 
 One change per arm. All arms reuse the campaign-b2 pattern (section 3).
@@ -196,6 +201,14 @@ from the launcher line. Restore deploy. Box-minutes: 60 (2 boots + 1 falsifier d
 - Acceptance: +3% over both controls standalone, or beats C alone when stacked.
 - Box-minutes: 50.
 
+Measured, 0004 session 4, D1 only (`armD1-lab`, no env gate, C7 at dec 4096): the dispatched-call
+rate is the pacing readout and it did not move. 93.1 calls/s and 42.98 ms per cycle against session 2's
+unpatched counter boot at 92.94 calls/s and 43.04 ms, no-op share still 0.500, and 1.8% worse than the
+one content-matched control of the night. That is the `h=0` branch of the prediction above: a 1 ms
+yield inside a 10.7 ms dispatch slot is absorbed by the pipeline instead of added to the wall. D1 is
+dead as a lever and harmless as a patch (needles 9/9, match 100, acc 4.94, pool unchanged). The sleep
+itself is still not counted anywhere, so the number skipped is unknown. FINDINGS session 4 4.
+
 ## 3. Measurement recipe (all arms)
 
 - Runner: clone `0002-campaign-b2.sh` to `0004-campaign.sh`, box-resident (OPS-AGENT rule 5).
@@ -242,6 +255,8 @@ C: census `0 0 0 35`?  no -> stop, re-read the ring invariant, no timing draws
    yes and +3% over both -> winner: night 5 runs C+D stack, then a productionization review
    yes but flat -> no-ops serialize (h~1): night 5 runs D, then re-measures C+D
 D: standalone +3%?  yes -> D gates ON by default on later boots.  no -> D only if C needs it
+   measured 0004 s4: no, the call rate is unchanged (42.98 ms per cycle against 43.04 unpatched), and
+   C is closed, so D needs nothing. D is out, and arm B at C11 is the last box option.
 ```
 
 ## 5. Open questions, resolved as recon steps inside arms (not a campaign)
@@ -256,5 +271,9 @@ D: standalone +3%?  yes -> D gates ON by default on later boots.  no -> D only i
 | R6 | is the 5+2 seeded at first decode or by a block break (b2 Q1) | DEBUG schedule lines during a fresh n7 ramp on the A census boot. n5/n8 cells night 5 | night 2/5 |
 | R7 | container-tree line offset (FINDINGS `:635-640` vs `:827-831`) | `git -C $V/vllm diff bb199515da -- vllm/v1/core/sched/scheduler.py` at first deploy, no boot | night 1 pre-flight |
 
-Out of scope here: productionizing arm C (upstream discussion belongs elsewhere), U(25) drain
-parity change (only if night 3 shows C7 class mix), and the expert-locality lever.
+Out of scope here: productionizing arm C (upstream discussion belongs elsewhere), U(25) drain parity
+change (only if night 3 shows C7 class mix), and the expert-locality lever.
+
+Update, 0004 session 4: the U(25) and U(10) terms are measured, and the expert-locality lever is
+answered rather than deferred. Batching by affinity lowers sum U, and arm C already took the largest
+such cut on the table (20.6 GB per cycle) with the wall rising. FINDINGS session 4 3 and 8.
