@@ -201,6 +201,8 @@ CC_ARGS=(--compilation-config "${CC_JSON}}")
 # This is a measurement boot for the acceptance question, not a promote.
 if [ "${SPEC:-mtp}" = "suffix" ]; then
     SPEC_CONFIG='{"method":"suffix","num_speculative_tokens":4}'
+elif [ "${SPEC:-mtp}" = "dflash" ]; then
+    SPEC_CONFIG="{\"method\":\"dflash\",\"model\":\"${DFLASH_PATH:-$HOME/models/Qwen3.8-Flash-Next-DFlash2}\",\"num_speculative_tokens\":${DFLASH_K:-4}}"
 else
     SPEC_CONFIG='{"method":"mtp","num_speculative_tokens":4}'
 fi
