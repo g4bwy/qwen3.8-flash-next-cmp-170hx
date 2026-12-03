@@ -158,6 +158,20 @@ from the launcher line. Restore deploy. Box-minutes: 60 (2 boots + 1 falsifier d
 - Rollback: launcher line restore, then deploy last_good.
 - Box-minutes: 70 (2 boots, 3 cells).
 
+Measured, 0004 session 5 (`armB-lab` f2139a137f = counter tree plus two CPU grid tests, the two
+launcher-config edits, judged on counts only): the lattice has no list to patch in `vllm.py`, the
+list is `serve-4x-1m.sh:192` and the derivation at `:2877-2887` hides the entry whenever
+`min(cdiv(55,5), max_num_seqs)` lands below it, so 11 requests need BOTH edits and 4 extra graphs
+are the whole cost. Estimates corrected: pool -0.335% (not -0.1..0.2%), boot +4 s (not +30-60 s).
+The C11 fills math is 394,104 each and 4.34 M total, 0.815 of pool, so no preemption regime
+arises: the C7 leg read preempts 0 and TTFT +0.11% against the shipped boot, and the C11 leg held
+11 residents with 0 preempts, usage 0.92, match 100 and acc 4.96 while the no-op share fell 0.500
+to 0.021 and tok/cycle rose 33.4 to 52.5 at 44.77 ms. Acceptance `agg >= +3%` is unreadable (the
+shipped tree cannot serve C11 and one draw settles nothing below ~7%), so the arm passes on counts
+and poses a capacity question. The `n7 C7 census identical` prediction is confirmed. FINDINGS
+session 5 2 to 4; the `phases spread ~4+4+3, phi 2.2-2.6, agg 1000-1120` prediction is not tested
+(it needs the probe, and this night ran none).
+
 ### Arm C: cadence experiment patch (the unifier, if E and A leave the split standing)
 
 - Patch, env gate `VLLM_PP_PHASE_ALIGN=1` (default 0 = byte-identical tree; session 3 shipped the

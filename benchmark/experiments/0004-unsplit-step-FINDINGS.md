@@ -2,7 +2,76 @@
 
 Spec: `0004-unsplit-step-SPEC.md`. Runners: `0004-arm-e.sh` (session 1) and
 `0004-session2.sh` (session 2), both box-resident (OPS-AGENT THE RULE 5). Trace reader:
-`0004-noop-anatomy.py`; census and U reads via `vllm-pp-trace-analyze`.
+`0004-noop-anatomy.py`; census and U reads via `vllm-pp-trace-analyze`. Session 5 adds
+`0004-session5.sh` and `0004-session5-analyze.py`; sessions 3 and 4 added
+`0004-session3.sh`, `0004-session4.sh` and `0004-session4-analyze.py`.
+
+## CAMPAIGN CLOSURE MEMO (2026-12-03, written after session 5)
+
+SPEC 1 found that one 7-stream decode cycle costs four dispatched calls at PP=4, and two of
+them carry no tokens. Session 1 measured the empty call at 5.15 ms of host time inside a
+42-45 ms cycle, which made the empty slots look like a quarter of the wall. Five sessions
+later the campaign closes with that prize shown to be smaller than the cycle it sits in, and
+with the one term SPEC 1 could not close, the concurrency term, measured at last.
+
+### Per-arm ledger
+
+| arm | change | measured | verdict |
+|---|---|---|---|
+| A | `--async-scheduling-depth 3`, launch flag only | census unmoved (no-op share 0.500, 35 tok/cycle); the prefill columns cleared +3% and the decode cycle went 42.96 to 45.22 ms | FAIL, and it failed exactly as the phase-latch model predicted. Depth is a prefill/decode trade, not a cadence fix. Session 2 5. |
+| B | `--max-num-seqs 12` plus the `55` lattice entry, two edited lines of the launcher config | shipped shape unmoved (preempts 0, TTFT +0.11%, share 0.500, needles 9/9); cost pool -0.335% and boot +4 s; at C11 eleven requests stay resident with 0 preempts, and the no-op share goes 0.500 to 0.021 | PASS on counts. Arm B never was a cadence lever: it opens the concurrency regime the shipped config cannot enter, where the same cycle carries 52.5 tokens instead of 33.4. Session 5. |
+| C | decode-phase fence, 26 lines behind `VLLM_PP_PHASE_ALIGN` | the mechanism delivered what it claimed (share 0.750, one 35-row class, `U(35)` = 122.07 counted, 20.6 GB less per cycle) and the wall rose to 46.05-47.84 ms | CLOSED. Fewer, bigger calls lose: the two real calls per cycle are where the four cards overlap. Session 3 6. |
+| D | skip the 1 ms sleep when a batch is in flight, 1 line | dispatch rate 93.1 calls/s against 92.94 unpatched, share still 0.500, and 1.8% worse on the one content-matched control | DEAD twice over: the `h=0` branch of its own prediction, and C is closed so nothing needs it. Session 4 4. |
+| E | union probe with the profiler off, env gate only | the probe costs 0.2% of the plateau; the torch profiler reads 46.72 ms per cycle inside its own window against 43.04 ms on the same boot by counter, and its export stall takes 7.5% of win avg | Probe acquitted, profiler convicted. 0002's -5.5% was the profiler sitting on the measurement. Session 2 4. |
+
+### What changed in understanding
+
+1. The phase freeze is not a bug to defrost, it is the overlap. `pp_size` calls must separate two
+   decodes of one request, so a 7-stream cycle has four slots and only two of them hold work.
+   Arm C filled the slots and the wall got worse; D showed the empty slot has 0.07 ms of host
+   work in it and the pipeline absorbs a 1 ms yield anyway. The second real call per cycle is the
+   machine's spare capacity, and only more streams can spend it.
+2. The U curve is measured, not guessed. `U(5)` 40.27-41.37, `U(10)` 57.84, `U(25)` 110.40,
+   `U(35)` 122.07, against 48.1, 91.7, 199.3 and 253.7 for uniform routing: ratios 0.86, 0.63,
+   0.55, 0.481. Expert-affinity batching is therefore a real byte lever and a dead wall lever,
+   because the largest cut it offers at C7 (20.6 GB per cycle) was taken and the wall rose.
+3. A single n7 draw resolves nothing below about 7%. Four shipped boots of one tree in one night
+   spanned 20.74% of ms per emitted token and 19.49% of sust agg, against 0.49% of TTFT, because
+   tokens per cycle follow the acceptance the salt drew (correlation -0.819). Rate columns that
+   mix content and machine are unusable at one draw; counts (residents, preempts, share, pool,
+   boot seconds) are usable at one draw, which is why session 5 judged on counts.
+4. Concurrency was the missing term, and it is a capacity decision. At eleven residents the cycle
+   wall stays in the C7 band (44.77 ms against 42.23-45.34) while all four calls carry work, so
+   the aggregate decode rises from 33.4 to 52.5 tokens per cycle. Nothing about the cadence had
+   to change to get it: the shipped `--max-num-seqs 8` was the ceiling.
+
+### Remaining levers, ranked
+
+1. int8 dense lane (THEORY gap 1). It is the only lever left that attacks bytes rather than
+   cadence, and it attacks the part of the read that is paid twice per emitted batch: 9.668 GB
+   shared per real call plus 12.81 GB per stream, against a counted `B` of 71.85 GB per split
+   cycle and 51.28 GB per merged cycle. Session 3's byte table is the prior, and 0002 read the
+   in-situ dense rate at 855 GB/s per card under the 200 W contract.
+2. Concurrency, using arm B as the door. The cost is 0.335% of the pool and 4 s of boot; the
+   benefit is the second half of every cycle. It needs a product decision about streams per
+   replica and a re-anchor of the C7/C11 acceptance bands before any timing claim.
+3. Protocol work: an N-draw band re-anchor. Session 4 6 names the cheapest fix, the same salt on
+   control and arm on separate boots, plus a fourth and fifth control whenever an arm lands
+   inside 5%. Until that exists, no 2% effect is measurable on this box at this shape.
+4. Upstream notes, not arms. `--async-scheduling-depth 3` bought +3% on prefill columns while it
+   cost 5% of the decode plateau, which is a prefill-latency trade someone upstream may want for
+   a different workload; and the CUPTI inflation (+8.6% on the cycle wall inside its own window,
+   plus an export stall) belongs in the `inference-optimisation` skill's methodology notes, since
+   it changed the conclusion of 0002.
+
+### Numbers of record after the campaign
+
+Decode cadence at C7, cross-night: 42.23-45.34 ms per cycle, 30.4-35.0 tok/cycle, no-op share
+0.500, 93 calls/s, 46-47 forwards/s. Decode cadence at C11: 44.77 ms per cycle, 52.5 tok/cycle,
+no-op share 0.021, 87.5 forwards/s. Config: pool 5,340,298 tokens shipped and 5,322,388 at
+`max_num_seqs` 12 with the 55 entry, boot 185-190 s either way, block 3232 and the groups line
+`kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)` unchanged by both edits (R5 answered).
+
 
 ## Session 1 (2026-12-03): R1 offline anatomy + arm E on the box
 
@@ -1185,3 +1254,195 @@ cells' MOE-UNION lines in boot order, which is the input the index join needs), 
 Lab trees `/home/gab/test/wt-armd1` (`armD1-lab`) and `/home/gab/test/wt-probecensus`
 (`probe-census-lab`), bundles `/tmp/0004-armd1-lab.bundle` and `/tmp/0004-probe-census-lab.bundle` on
 both hosts.
+
+---
+
+## Session 5 (2026-12-03): arm B at C11 on counts, and the campaign closes
+
+Session 4 9 left two ways to spend the night and said the data favored the memo. This session ran
+arm B first, because SPEC 4's decision tree had exactly one box option left, and it wrote the memo
+when the box came back. Every verdict here is a count. No timing claim is made anywhere in this
+session, and 1 says why.
+
+### 0. Arm tree, the config edit, and the CPU read
+
+| item | value |
+|---|---|
+| lab tree | `/home/gab/test/wt-armb`, branch `armB-lab`, head `f2139a137f67274fc4214a8fc1952faea049b06f`, tree `5a4394f039660f3690ddb8b43b1f00574bd68185` |
+| base | the counter tree `55caef5ca1` (unsplit-lab, child of shipped `bb199515da`), so `vllm:zero_token_steps_total` answers on this boot |
+| tree delta | test-only: two capture-grid tests in `tests/compile/test_config.py`. Nothing runtime |
+| config delta | two lines of `patchset/serve-4x-1m.sh`: `--max-num-seqs 8` to `12` (line 239) and `55` into the `cudagraph_capture_sizes` lattice (line 192) |
+| bundle | `/tmp/0004-armB-lab.bundle`, 1419 B, `--not 55caef5ca1`, on both hosts |
+| artifacts | `vllm-link-artifacts --base wt-unsplit --tree wt-armb`: 1987 links, `--check` reports ok=1987 missing=0 drift=0 foreign=0 |
+
+The SPEC said the grid lives at `vllm.py:2877-2887`. Read exactly, that is the derivation, not a
+list: `decode_sizes = sorted({min(cdiv(s, q), max_num_seqs) for s in shared_sizes for q in
+target_query_lens ...})`. The list itself is the launcher's `cudagraph_capture_sizes` JSON, so the
+arm B change is config in two places and no code. `max_num_seqs` is argv, and argv cannot ride a
+systemd drop-in, so both edits went into the one file that holds both.
+
+CPU, before the box: the derived grid, measured by `_set_cudagraph_sizes` under MTP-4 and the
+launcher's 9728-token budget.
+
+| max_num_seqs | lattice | decode requests | graphs |
+|---|---|---|---:|
+| 8 | shipped | `[1, 2, 3, 4, 5, 6, 7, 8]` | 23 |
+| 8 | plus 55 | `[1, 2, 3, 4, 5, 6, 7, 8]` | 24 |
+| 12 | shipped | `[1, 2, 3, 4, 5, 6, 7, 8, 10, 12]` | 26 |
+| 12 | plus 55 | `[1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12]` | 27 |
+
+Two facts came out of that table before any boot. Eleven requests need both edits, since
+`cdiv(55, 5) = 11` is the only route to the 11th graph and `min(11, 8) = 8` hides it at the shipped
+config. And four more graphs is the whole cost, not the three-to-six SPEC guessed. Tests: 87
+passed in the capture/grid selection, `tests/compile/test_config.py` full-file failure set
+identical to the base tree (13 CPU-environment failures on both), `ruff format --check` and
+`ruff check` clean.
+
+### 1. Why this session carries no timing claim
+
+OPS-AGENT THE RULE 3 and session 4 6 together void a single-draw n7 timing column: four shipped
+boots of one tree on one night spanned 20.74% of ms per emitted token, 19.49% of sust agg and
+14.77% of win avg, because tokens per cycle follow the acceptance the salt drew. This night has
+one draw per cell. It therefore reads residents, preempts, TTFT (0.49% spread on the same evidence,
+so a 2% move is a move), calls per second, the census share, pool and boot seconds, plus the
+correctness instruments. `0004-session5.sh` has no control pair and no `session_validity`
+function, because there is no timing verdict to protect.
+
+### 2. Verdict (i): the grid change costs the shipped shape nothing
+
+U1 is the shipped boot at C7 (salt 167340), U2 the arm B boot at the same shape (salt 167341).
+
+| read | U1 shipped | U2 arm B |
+|---|---|---|
+| boot seconds | 185 | 189 |
+| pool tokens | 5,340,298 | 5,322,388 (-0.335%) |
+| decode grid | `[1..8]`, FULL 8/8, PIECEWISE 23/23 | `[1..8,10,11,12]`, FULL 11/11, PIECEWISE 24/24 |
+| preemptions in cell | 0 | 0 |
+| TTFT mean s | 264.9 | 265.2 (+0.11%) |
+| TTFT distribution s | min 229.4, med 251.2, max 312.7 | min 230.0, med 250.2, max 313.3 |
+| no-op share at plateau | not counted (no counter on the shipped tree) | 0.500 |
+| forwards per s, all-decode window | 46.3 | 46.2 |
+| cycle ms, all-decode window | 43.23 | 43.17 |
+| tok/cycle | 28.3 | 33.4 |
+| acc / match / bg | 4.67 / 71% / 0 | 4.95 / 100 / 0 |
+| needles | ok=9 bad=0, cold baseline 3/3 | ok=9 bad=0, cold baseline 3/3 |
+| accept_window | not run | MEAN 4.995, n=3 |
+
+`C7-GATE` printed `C7-UNCHANGED`. The forward rate, the cycle wall, the TTFT distribution and the
+preempt count are the same on both boots, and the token-per-cycle difference is the salt's
+acceptance (4.67 against 4.95), which is the content term session 4 6 named. What arm B does cost
+is 17,910 KV tokens (0.335% of the pool) and 4 s of boot. That pool move is outside the 0.3% boot
+band SPEC 3 set, so `GATE-WARN` fired on it and it is recorded here rather than smoothed: SPEC's
+own estimate was -0.1 to -0.2% for 3-6 captures, and 4 captures cost a third of one percent.
+
+Arm B is not dead as a shipped-config change. Its price is a fraction of a percent of pool and its
+C7 behavior is identical.
+
+### 3. Verdict (ii): eleven stay resident, and the empty slots go away
+
+The fills math first, since the session brief and SPEC disagreed. `bench.py:582` computes
+`depth = int((ctx - decode) * pct / 100 * 0.99)`, so `--fills 40 --concurrency 11` is 394,104
+tokens each and 4,335,562 in total, 0.815 of the 5,322,388 pool. SPEC 2's 11 x 395k = 4.35 M is
+right and the preemption regime the brief sketched belongs to `--fills 67` (11 x 660k = 7.27 M,
+which no pool here admits). So the C11 question is not whether the pool thrashes. It is whether
+admission and the grid let eleven streams sit and run, and whether the cadence survives it.
+
+| read | value |
+|---|---|
+| residents, all-decode samples | 11 in 31 of 69 samples; histogram `{9: 1, 10: 2, 11: 31}` |
+| peak running | 11 |
+| preemptions in cell | 0 |
+| peak `kv_cache_usage_perc` | 0.9198 |
+| TTFT s | min 128.0, median 222.7, p95 297.2, max 297.3 (mean 214.4) |
+| cell wall / in-rate / out | 332.9 s / 13,024 tok/s / 45,057 tokens |
+| acc / match / accwin / bg | 4.96 / 100% / 4.99 / 0 |
+| all-decode window | 35.2 s at 1,172.7 tok/s |
+| steps per s in window | 89.3 dispatched, of which 87.5 carry tokens |
+| no-op share | 0.021 in window, 0.018 over the cell (65 zeros against 3,471 real) |
+| cycle wall in window | 44.77 ms, inside the cross-night C7 band 42.23-45.34 |
+| tokens per cycle | 52.5 against 33.4 at C7 on the same night |
+| tokens per call that carries work | 13.4 at C11 against 16.8 at C7 |
+
+`C11-GATE` printed `C11-KEEPS-11`. Eleven resident, zero preempts, usage 0.92, correctness
+untouched. SPEC 2's own acceptance (`agg >= +3%` over a same-shape shipped draw) cannot be read,
+because the shipped tree cannot serve C11 at all and one draw settles nothing under 7%; the
+`C11-NOTE` line says exactly that on the record.
+
+### 4. Verdict (iii): the census at C11, for THEORY
+
+SPEC 1.2 said seven streams latch into two of the four slots. Session 5 watched the same engine
+with eleven. The dispatched rate did not change (89.3 calls/s at C11 against 92.7 at C7, and the
+cycle wall stayed in band), while the calls carrying tokens went from 46.2/s to 87.5/s. The four
+slots filled up; the loop did not speed
+up. That is the direct measurement of the concurrency term SPEC 1.6 left open, and it is the
+mechanism behind the memo's first line: the no-op call was never wasted time, it was an unfilled
+slot, and only more streams can fill it.
+
+### 5. Correctness gates on both experiment boots
+
+| gate | read | verdict |
+|---|---|---|
+| needles on U1 and on U2, after their cells | ok=9 bad=0 and cold baseline 3/3 on both boots | PASS |
+| accept_window on the arm B boot | MEAN 4.995 n=3, warm pass 67.7 s | PASS, inside the 4.90 band |
+| C11 in-cell correctness columns | match 100%, acc 4.96, bg 0, preempts 0, usage 0.92 | PASS |
+| patch-9 pin / block geometry | `Setting attention block size to 3232` and the groups line byte-identical between U1, U2 and the restore boot | PASS, and R5 answered: the `8` in `kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)` does not track `max_num_seqs` |
+| boot gates | `max_num_batched_tokens': 9728`, `speculative_config=SpeculativeConfig(method='mtp'`, counter metric present on U2 and absent on both shipped boots | PASS |
+| edit landed, two ways | boot log `'max_num_seqs': 12` and `'decode_cudagraph_capture_request_sizes': [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12]`, plus `--max-num-seqs 12` in the serving argv | PASS |
+| experiment isolation | `align_env_lines=0`, `probe_env_lines=0`, `profile_route_lines=0` on all three boots, no drop-in directory at any point | PASS |
+| engine health | 3 boots, 0 ERROR and 0 Traceback lines after every banner, bootmark identical inside all three cells | PASS |
+| production at the end | `bb199515da` / tree `c76a5004b9`, unit active, health 200, pool 5,340,298, grid back to `[1..8]`, `serve_matches_backup=yes`, `dropin=none`, `last_good` on the shipped pair | PASS |
+
+### 6. Measurement failures of this session
+
+1. Two bugs in `residency`, found after the run by reading the recorded CSVs. The insertion sort
+   ended with `v[j] = t` instead of `v[j + 1] = t`, and `mode_run` was taken as `v[1]`, the
+   smallest key, not the argmax of the histogram. So the `residency` column in `rows.tsv` and the
+   `C11-GATE` line printed a histogram in the wrong order and a mode that was really the maximum.
+   Both are fixed in the committed script, and the stub now checks them on a synthetic
+   nine-and-eleven resident file. Every count in section 3 comes from
+   `0004-session5-analyze.py` over the recorded `pool-167342.csv`, which computes the argmax
+   correctly and returns 11 with 31 of 69 samples, so verdict (ii) does not move.
+2. `c7_gate` compared `prompt_tokens_each` for exact equality and printed `same_shape=NO` on two
+   cells of the same shape. The two salts differ by one stream seed, which changes the tokenized
+   length by 5 tokens out of 660k. The comparison now allows 0.1%.
+3. The session brief's C11 demand figure (11 x 662k = 7.28 M over a 5.34 M pool) is the fills-67
+   size. At the SPEC recipe of `--fills 40` the demand is 0.815 of pool, so this night could not
+   have produced the preemption collapse the brief asked about, and did not need to.
+4. The shipped baseline cell drew `match` 71% with acc 4.67, under SPEC 3's valid-cell rule of
+   `match = 100`. Session 4's same-tree controls drew 98, 100, 87 and 90 on four boots, so this
+   column is content, and needles passed 9/9 on that same boot. Since the cell's job was the
+   TTFT and preempt baseline, and neither moved, the verdict stands, and the gate reads the
+   arm's own row for `match`.
+5. SPEC 2 arm B estimated 3-6 new captures, pool -0.1 to -0.2%, and boot +30-60 s. Measured: 4
+   captures, -0.335% pool, +4 s. The pool estimate was too generous by roughly a factor of two
+   and the boot estimate too pessimistic by an order of magnitude.
+
+### 7. Verdicts, and closure
+
+1. Verdict (i): the grid change costs the shipped C7 shape nothing that a count can see. Arm B
+   survives as a config change with a 0.335% pool price.
+2. Verdict (ii): arm B is not closed. Admission and the grid hold 11 residents with 0 preempts and
+   unchanged correctness, and the cadence readout says those 11 streams occupy all four pipeline
+   slots (no-op share 0.021 against 0.500 at C7).
+3. Verdict (iii): the concurrency term, which was SPEC 1.6's last open term, is on the record. See
+   section 4 and the closure memo.
+4. Campaign: CLOSED. A, C and D are dead, E is settled, B passed its count gates and asks a
+   capacity question rather than a cadence one. The remaining ranked levers, the protocol note and
+   the upstream notes are in the closure memo at the top of this file.
+
+### 8. Artifacts
+
+Box, `/home/vllm/stacks/qwen38-fn/`: `logs/session5/` (`STATUS.log`, `pre.txt`,
+`deploy-{U1,U2,restore}.log`, `boot-{U1,U2,restore,selftest-boot}.txt`,
+`n7-{167340,167341}.log`, `c11-167342.log`, `cell-{167340,167341,167342}.json`,
+`pool-{167340,167341,167342}.csv` with the 5 s counters, `rows.tsv`, `needles-{U1,U2}.log`,
+`accwin-U2.log`, `serve-4x-1m.sh.orig`, `fetch.log`, `session5.tgz`), plus
+`logs/session5-driver.log` with `.pid` and `.rc`, and `logs/session5-selftest.log` with its own
+pair. Runner: `benchmark-run/0004-session5.sh`, modes `--selftest`, `--cellstub`,
+`--boots <list of U1,U2,U3>`; config edit file `patchset/serve-4x-1m.sh`, restored from the
+recorded backup and verified byte-identical.
+
+Local: `logs/smoke-container/session5/` (the box directory, fetched), and the committed
+`benchmark/experiments/0004-session5.sh` plus `0004-session5-analyze.py`. Lab tree
+`/home/gab/test/wt-armb` (`armB-lab`), bundle `/tmp/0004-armB-lab.bundle` on both hosts. Box run
+1902 s, exit 0, three deploys of 185, 189 and 186 s.

@@ -491,3 +491,48 @@ are untouched. Data and arithmetic: `experiments/0002-n7-diagnostic-FINDINGS.md`
    wide and duty per card is only 0.43 to 0.55; then the per-stream 12.81 GB. The 14 ms rank-0
    host bubble at results.md:3669 is the cadence no-ops plus pipeline wait, not a submission stall,
    so the per-step host sync is off the list.
+
+## Amendment 2026-12-03 (0004 closure): the split cycle, the measured U curve, and the concurrency term
+
+Campaign 0004 ran five box sessions on this stack and closed every arm of its spec. Evidence and
+tables: `experiments/0004-unsplit-step-FINDINGS.md`, whose closure memo at the top is the summary.
+This section replaces points 1 and 5 of the previous amendment where measurement moved them.
+Sections 0 to 10 and the earlier amendment stand as written.
+
+1. The split cycle in point 1 is confirmed and now has its concurrency dependence measured. One
+   7-stream cycle is four dispatched calls, two of them carrying 25 and 10 rows and two carrying
+   nothing, in 42.23 to 45.34 ms with a no-op share of 0.500 and 30.4 to 35.0 tokens per cycle
+   (`tok/cycle` tracks the acceptance the salt drew, not the machine). At eleven residents the same
+   engine dispatches at the same rate (89.3 calls/s against 92.7) and the same wall (44.77 ms), and
+   all four calls carry work: no-op share 0.021, 52.5 tokens per cycle, 87.5 token-bearing steps
+   per second against 46.2 at seven streams. The empty call is therefore an unfilled pipeline slot.
+   Point 5's lead lever, un-splitting the step, is measured and rejected on its own terms.
+2. The empty slot is not a prize. It holds 0.07 ms of host work (session 1 1.2), and skipping the
+   1 ms sleep inside it left the dispatched rate unchanged at 93.1 calls/s against 92.94 (session
+   4 4), which is the `h=0` branch of that arm's prediction.
+3. Filling the slots is also not a prize on the wall. Forcing one 35-row call per cadence period
+   removed 20.6 GB of shared expert read per cycle by construction and the wall rose to 46.05 to
+   47.84 ms (session 3 4 and 6). The two real calls per cycle are where the four cards overlap, so
+   the phase freeze is load-bearing. This is the answer to the question this file raised about the
+   four-card column: the overlap is available only across more streams, never by fewer, larger
+   calls.
+4. The `U` terms in point 2 are now measured at every class the shipped cadence produces, which
+   closes the guessed terms in section 1.6: `U(5)` 40.27 (c1) and 41.37 (n7), `U(10)` 57.84,
+   `U(25)` 110.40, `U(35)` 122.07, against 48.1, 91.7, 199.3 and 253.7 for uniform routing. The
+   locality ladder reads 0.86, 0.63, 0.55, 0.481. Expert-affinity batching lowers sum `U` and is
+   already spent: the largest cut on the table at C7 was taken and the wall ignored it.
+5. Lever order at n7, replacing point 5. First the int8 dense lane (gap 1), because it attacks the
+   fixed read that is paid once per token-bearing call, 9.668 GB shared per call plus 12.81 GB per
+   stream, against a counted 71.85 GB per split cycle and 51.28 GB per merged one, and because
+   `g` measures 855 GB/s per card in situ rather than the 1,330 the single-stream model assumes.
+   Second concurrency: `--max-num-seqs` 12 with the `55` lattice entry costs 0.335% of the pool and
+   4 s of boot, holds 11 residents with zero preemptions, and doubles the token-bearing call rate.
+   It is a capacity decision about streams per replica, and it needs the acceptance bands
+   re-anchored at the new shape before any rate claim. Third protocol work: the same salt on
+   control and arm on separate boots, plus extra controls inside 5%, since one draw at this shape
+   resolves nothing below about 7%. Cadence arms are closed and are not on this list.
+6. Two instrument corrections belong with the method, not the model. The union probe costs 0.2% of
+   the plateau and is safe to leave on for census boots (session 2 4); the torch profiler reports
+   46.72 ms per cycle inside its own window against 43.04 ms measured on the same boot by the step
+   counter, +8.6%, and its export stall lands in the cell, so a profiled boot cannot carry a
+   timing draw.
