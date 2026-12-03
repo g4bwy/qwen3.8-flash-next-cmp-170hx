@@ -16,6 +16,7 @@
   "kv_bytes_per_token": 832,
   "draft_layer_gb": 0.230,
   "draft_head_gb": 0.253,
+  "draft_head_gb_measured": 0.2024,
   "spec": [
     { "drafts": 0, "accept": 1.0 },
     { "drafts": 4, "accept": 4.85 }
@@ -25,6 +26,7 @@
 
   "_provenance": {
     "bandwidth_gbs": "Per-card pure streaming read, measured 2026-10-25 (results.md:3558-3564). GA100 4096-bit HBM2e, mem clock pinned 1728 MHz. NOT the 1593 GB/s copy figure, which counts read plus write. Probed at the 1470 MHz idle app clock; memory clock is flat under load so this term does not derate with the power cap, but the SM issue rate falls 11-17% at 1215-1305 MHz, so treat 1130-1330 GB/s as the load-time band.",
+    "draft_head_gb": "0.253 = 49,508 x 2,560 bf16 assumption kept so published tables stay conservative; measured 0.2024 (49,508 x 2,048, safetensors-bytes 2026-12-03). Step -0.98%, c1 ceiling +1%.",
     "peak_tflops": "4 cards x 161.9 TFLOPS bf16. Measured 182.3 TFLOPS bf16 per card at the 1470 MHz idle clock (results.md:2429, crit probe 2026-10-23), scaled by 1305/1470 for the sustained power-cap clock (SwPowerCap, clocks captured 2026-12-02, results.md:5812). Datasheet peak is 223 TFLOPS per card at 1470 MHz.",
     "mfu": "Skill default: 50% of measured peak FLOPS as the practical prefill ceiling.",
     "dense_gb": "Non-expert, non-embedding weights of the 48 target layers, bf16 in the checkpoint: GDN projections 4.174 GB + QSA projections incl. indexer 1.234 GB + shared experts 0.472 GB + routers 0.126 GB + hyper-connection 1.269 GB + norms/conv/misc 0.209 GB. Summed from safetensors headers of Qwen/Qwen3.8-Flash-Next-FP8.",

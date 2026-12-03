@@ -163,7 +163,7 @@ num_speculative_tokens`) and emits `accept` = 4.85 tokens.
 | routed experts, fp8 | 8.589 | 40.2% | 36.4 distinct experts per layer, measured (results.md:3032), x 4.9158 MB x 48 |
 | `lm_head`, bf16 | 1.271 | 5.9% | once per step |
 | GDN recurrent state, read + write | 1.155 | 5.4% | **hand** 36 layers x 3.21 MB x 2 x 5 rows |
-| draft head, 49,508 rows x 4 iterations | 1.014 | 4.7% | patch 2 already cut this from 5.084 GB |
+| draft head, 49,508 rows x 4 iterations | 1.014 | 4.7% | patch 2 already cut this from 5.084 GB; measured 0.1885 GiB/iter bf16 at 2,048-wide draft hidden (safetensors-bytes, 2026-12-03) - see resolved flags 7/8 |
 | QSA index scan over the context | 0.822 | 3.8% | 13 KV layers x 988,461 x 64 B/token; measured 63.2 MB per layer-step (results.md:3562) |
 | draft dense x 4 | 0.724 | 3.4% | 0.181 x 4 |
 | draft experts x 4 | 0.189 | 0.9% | 10 of 512 of the draft layer's own experts per iteration |
@@ -427,12 +427,16 @@ Flagged so a reader can discount each one separately.
    run once per prefill token, the indexer is assumed to read L/4 compressed keys with 4 query
    heads, and the GDN chunked-prefill terms are reduced to the state update. A 10 to 15% error on
    the total is plausible; the 19,638 tok/s ceiling is 19,000 to 20,500 under it.
-7. **Draft head dtype.** 49,508 x 2560 x 2 B assumed bf16 = 0.254 GB per iteration. results.md:2558
-   quotes 192 MiB for the same object, which fits neither bf16 (242 MiB) nor int8 (121 MiB). If the
-   head is really narrower, the step loses 0.5 GB and the c1 ceiling gains about 4%.
+7. **Draft head dtype. RESOLVED 2026-12-03 by measurement** (`safetensors-bytes` on
+   `vocab/mtp_draft_lm_head.safetensors`): 0.1885 GiB = 192 MiB bf16, one tensor - results.md:2558
+   was right and this table's 0.254 GB/iter was wrong because the head is 49,508 x **2,048**, the
+   draft's own hidden width, not the target's 2,560. True step cost 0.810 GB, so the step totals
+   21.166 GB (-0.98%) and the c1 device ceiling ~305 tok/s (+1%), NOT the ~4% this flag guessed.
+   Tables keep 1.014 GB / 21.37 GB / 302 as the conservative published figures.
 8. **The 49,508-row draft head is built at load** by patch 2 from `mtp_draft_vocab_ids.pt`, so its
-   bytes are not in the checkpoint header sums; the 0.254 GB is arithmetic from the config's
-   vocab and the gate line "MTP drafter scores a 49508-token draft vocabulary".
+   bytes are not in the checkpoint header sums - confirmed: the file itself measured exactly
+   49,508 x 2,048 x bf16, and the 5.084 GB pre-pruning figure in the table above is consistent
+   with the 48 x 2560 geometry patch 2 replaced.
 9. **Startup 3.3 GB/s best-case source rate**, extrapolated from one 41.85 s rank line measured on a
    different tree. The disk itself was never benchmarked. The floor of 93 s inherits that error.
 10. **PLE n-gram gather is not modelled at all.** A 51.19 GB fp8 table, host pinned, gathered over
