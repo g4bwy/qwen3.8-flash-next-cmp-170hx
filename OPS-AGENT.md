@@ -76,8 +76,19 @@ This endpoint serves the reasoning of every agent working on it. Consequences:
    remotely - do not compare across setups. Chat traffic inside a fill mimics the
    missing-9728 prefill signature (~10.2k/91s): contamination looks like
    regression; suspect it first.
-4. Write every artifact to disk the moment it is produced; assume you may die before
-   the next step, and make each step resumable from files.
+4. Write every artifact to disk the moment it is produced; assume you may die before the
+   next step, and make each step resumable from files.
+5. A LOCAL process is your hostage: when the harness tears your session down (endpoint
+   death mid-turn), everything you spawned locally dies with it - including "detached"
+   nohup orchestrators - mid-sequence. Multi-phase sequences that touch the service must
+   live ON THE BOX: write a campaign script, scp it, run it via ssh-detached-run. The
+   script is nobody's child; service restarts cannot orphan it. Two campaign agents died
+   2026-12-03 exactly this way (local orchestrator gone in the stop gap; service stayed
+   down; owner started it by hand - twice).
+6. Not even one-shot `pgrep -f`: for the serving pid use
+   `systemctl --user show --value -p MainPID qwen38-fn.service`. The 2026-12-03
+   verification command that read the wrong /proc/environ was pgrep -f head -1 matching
+   its own ssh shell.
 
 ## Failure playbook
 - Deploy failed -> auto-rollback fires: verify the rolled-back boot against the
