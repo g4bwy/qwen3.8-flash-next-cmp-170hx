@@ -1,7 +1,7 @@
 From c18b355cf9feae87e7d163e2e6843fba443c0e87 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:24:13 +0100
-Subject: [PATCH 1/7] [Spec Decode][Qwen4Exp] Allow a DFlash drafter in the
+Subject: [PATCH 1/9] [Spec Decode][Qwen4Exp] Allow a DFlash drafter in the
  method gate
 
 Qwen4Exp's config gate rejected every speculative method outside MTP and
@@ -76,10 +76,13 @@ index e620b13252..eefa9c35f0 100644
              )
  
  
+-- 
+2.55.0
+
 From 64bc90475013efdb06661ab6a4d78f6a040f8894 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:26:12 +0100
-Subject: [PATCH 2/7] [Spec Decode][Qwen4Exp] Capture the HC-boundary states
+Subject: [PATCH 2/9] [Spec Decode][Qwen4Exp] Capture the HC-boundary states
  DFlash drafts from
 
 DFlash is trained on completed target layer outputs with the
@@ -443,10 +446,13 @@ index fca0f72e63..f6cbdc0dd1 100644
          if intermediate_tensors is not None:
              inputs_embeds = None
          if inputs_embeds is not None and get_pp_group().is_first_rank:
+-- 
+2.55.0
+
 From c103f08705679e59e212be9c7f7ac0f69be829d3 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:28:43 +0100
-Subject: [PATCH 3/7] [Spec Decode][Qwen4Exp] Relay aux hidden states over
+Subject: [PATCH 3/9] [Spec Decode][Qwen4Exp] Relay aux hidden states over
  pipeline parallel
 
 The generic aux-state relay puts each stage's taps into the handoff and
@@ -573,10 +579,13 @@ index f6cbdc0dd1..17f3c764bb 100644
              if self._pp_int8_hop:
                  intermediate["hidden_states"], intermediate["hidden_scale"] = (
                      _pp_hop_quantize(hidden_states, self.config.hc_count)
+-- 
+2.55.0
+
 From 84dd683cc66ea122684e78bb68225c6accf8bab6 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:33:16 +0100
-Subject: [PATCH 4/7] [Bugfix][Spec Decode] Keep HC-residual widening off
+Subject: [PATCH 4/9] [Bugfix][Spec Decode] Keep HC-residual widening off
  aux-state drafters
 
 DraftModelSpeculator sized its hidden buffers from the target's
@@ -676,10 +685,13 @@ index 8ce2229fcd..cbdc5cdbef 100644
      target_cls = get_model_cls(vllm_config.model_config)
      return hasattr(target_cls, "get_mtp_target_hidden_states")
  
+-- 
+2.55.0
+
 From b6e69b28f13549416004c369beb211945fdfe940 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:47:45 +0100
-Subject: [PATCH 5/7] [Test][Qwen4Exp] Pin the aux hidden state interface the
+Subject: [PATCH 5/9] [Test][Qwen4Exp] Pin the aux hidden state interface the
  pipeline gate reads
 
 supports_eagle3 was already true through the Qwen3.5 base while no
@@ -721,10 +733,13 @@ index cc2ecb4598..5cc2dcd792 100644
  QSA_INDEXER_COMPRESS_RATIO = 4
  SERVED_ATTN_BLOCK_SIZE = 1616
  
+-- 
+2.55.0
+
 From 75b50e20e9b4f200324741d95c528b34cdd5151d Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:27:09 +0100
-Subject: [PATCH 6/7] [Test][Qwen4Exp] Pin aux hidden states clear of the int8
+Subject: [PATCH 6/9] [Test][Qwen4Exp] Pin aux hidden states clear of the int8
  pipeline hop
 
 The stage-end tap is packed into the handoff while only hidden_states
@@ -774,10 +789,13 @@ index 5cc2dcd792..3f80f7f6e5 100644
  QSA_INDEXER_COMPRESS_RATIO = 4
  SERVED_ATTN_BLOCK_SIZE = 1616
  
+-- 
+2.55.0
+
 From c59ef5e62053bbaeb639afe2ba6c7ce07f7f7b71 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:36:03 +0100
-Subject: [PATCH 7/7] [Qwen4Exp] Keep the aux capture's layer parameter as
+Subject: [PATCH 7/9] [Qwen4Exp] Keep the aux capture's layer parameter as
  nn.Module
 
 A precise Qwen4ExpDecoderLayer annotation only moved the error: the layer
@@ -829,3 +847,308 @@ index 17f3c764bb..adae7a80d1 100644
          if intermediate_tensors is not None:
              inputs_embeds = None
          if inputs_embeds is not None and get_pp_group().is_first_rank:
+-- 
+2.55.0
+
+From dfd45a5690b91eb0b215b96e0bfe01cbbeb9b8dd Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 04:11:26 +0100
+Subject: [PATCH 8/9] [Bugfix][Spec Decode][Qwen4Exp] Give the drafter's stage
+ the embedding
+
+The first GPU boot of the DFlash2 drafter died on Worker_PP3 inside
+load_dflash_model: "DFlash2Qwen3ForCausalLM needs the target input
+embedding, but it is unavailable on this PP stage". The incoai
+checkpoint ships 81 tensors with no embed_tokens and no lm_head, so the
+draft borrows both from the target, and maybe_share_target_embed found a
+PPMissingLayer on stage 3 because Qwen4Exp keeps embed_tokens on stage 0
+alone.
+
+Qwen4Exp was the only decoder in this tree that ignored
+spec_decode_needs_target_embed. Adding the clause puts the last stage on
+the route llama, qwen3, qwen3_5, qwen3_next, gpt_oss, deepseek_v4 and
+minimax_m3 already take for a drafter that shares the input embedding:
+the stage builds a real VocabParallelEmbedding, the ordinary target
+weight load fills it from model.language_model.embed_tokens.weight (bf16,
+248320 x 2560, TP1 so no vocab padding), and the draft module is
+repointed at it. Nothing was needed on the draft side: the registry
+already reports may_use_target_embed for the class, because
+SupportsEagleBase declares has_own_embed_tokens = False and DFlash never
+overrides it, and DFlashSpeculatorConfig sets uses_target_hidden_states.
+
+Reading the embedding from the target checkpoint into a draft-allocated
+table, the way the served Qwen4Exp MTP head does through
+_remap_mtp_weight_name, was rejected: it costs the same memory, and the
+MTP trick only works because that draft reads the target path. DFlash
+loads from its own file, so route (a) needs either a second walk of the
+173 GB target checkpoint on stage 3 or a sliced safetensors reader of its
+own. Shipping rows from stage 0 on demand was rejected too: the table
+never changes, and it buys 1.18 GiB with a backward pipeline dependency
+and a sync inside the draft step.
+
+Cost is one extra 1.184 GiB resident on the last stage, charged to the
+weight load, and only for a boot whose drafter declares the dependency.
+The served MTP boot keeps its single copy. The AMD copy of the model
+stays untouched, as in the rest of the series: it has no aux capture, so
+it cannot serve a DFlash draft at all.
+---
+ vllm/models/qwen4_exp/nvidia/model.py | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index adae7a80d1..83b1e448b2 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -72,6 +72,7 @@ from vllm.model_executor.models.utils import (
+     make_layers,
+     maybe_fuse_shared_experts,
+     maybe_prefix,
++    spec_decode_needs_target_embed,
+ )
+ from vllm.models.common.ops.sequence_parallel import (
+     sp_all_gather,
+@@ -497,10 +498,22 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
+         else:
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+-        if get_pp_group().is_first_rank:
++        first_rank = get_pp_group().is_first_rank
++        # A drafter that borrows the target embedding runs on the last stage,
++        # where the target inner is otherwise a PPMissingLayer, so this stage
++        # needs its own loaded copy of it (see `maybe_share_target_embed`).
++        if first_rank or spec_decode_needs_target_embed(vllm_config):
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size, config.hidden_size
+             )
++            if not first_rank:
++                logger.info_once(
++                    "Qwen4Exp keeps the target input embedding on this pipeline "
++                    "stage for the drafter (%.2f GiB)",
++                    self.embed_tokens.weight.numel()
++                    * self.embed_tokens.weight.element_size()
++                    / 2**30,
++                )
+         else:
+             self.embed_tokens = PPMissingLayer()
+ 
+-- 
+2.55.0
+
+From ebd07a381128976a2f02b1621f61840d4bd70387 Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 04:14:25 +0100
+Subject: [PATCH 9/9] [Test][Qwen4Exp] Pin the embedding a last-stage DFlash
+ draft borrows
+
+Build the decoder the way each of four pipeline workers builds it and
+assert where the input embedding ends up: stage 0 always, stage 3 only
+for a drafter that declares the dependency, and stage 3 never for the
+served MTP or ngram boots. Then load the checkpoint name the real FP8
+target uses, model.language_model.embed_tokens.weight, beside the MTP
+head's table the target loader drops, and hand the stage to
+maybe_share_target_embed, which is the call that raised on Worker_PP3.
+---
+ tests/models/qwen4_exp/test_config.py | 180 +++++++++++++++++++++++++-
+ 1 file changed, 179 insertions(+), 1 deletion(-)
+
+diff --git a/tests/models/qwen4_exp/test_config.py b/tests/models/qwen4_exp/test_config.py
+index 3f80f7f6e5..b95b859200 100644
+--- a/tests/models/qwen4_exp/test_config.py
++++ b/tests/models/qwen4_exp/test_config.py
+@@ -20,7 +20,10 @@ from vllm.model_executor.models.config import (
+     Qwen3_5ForConditionalGenerationConfig,
+     Qwen4ExpForConditionalGenerationConfig,
+ )
+-from vllm.model_executor.models.utils import make_empty_intermediate_tensors_factory
++from vllm.model_executor.models.utils import (
++    PPMissingLayer,
++    make_empty_intermediate_tensors_factory,
++)
+ from vllm.models.qwen4_exp.amd.model_state import (
+     Qwen4ExpModelState as AmdQwen4ExpModelState,
+ )
+@@ -650,6 +653,181 @@ def test_qwen4_exp_declares_aux_hidden_states_over_pp() -> None:
+     verify_supports_aux_hidden_states_over_pp(wrapper, "dflash")
+ 
+ 
++class _StageEmbed(torch.nn.Module):
++    """Stand-in for `VocabParallelEmbedding`: a table the loader can fill."""
++
++    def __init__(self, num_embeddings: int, embedding_dim: int, **kwargs) -> None:
++        super().__init__()
++        self.weight = torch.nn.Parameter(
++            torch.zeros(num_embeddings, embedding_dim), requires_grad=False
++        )
++
++
++def _pp_stage_model(
++    monkeypatch,
++    *,
++    pp_rank: int,
++    pp_size: int = 4,
++    method: str | None = "dflash",
++    may_use_target_embed: bool = True,
++    uses_target_hidden_states: bool = True,
++) -> Qwen4ExpModel:
++    """Build `Qwen4ExpModel` the way worker `pp_rank` of a pipeline builds it."""
++    module = import_module(_NVIDIA_MODEL)
++    pp_group = SimpleNamespace(
++        world_size=pp_size,
++        is_first_rank=pp_rank == 0,
++        is_last_rank=pp_rank == pp_size - 1,
++    )
++    monkeypatch.setattr(module, "get_pp_group", lambda: pp_group)
++    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_group)
++    monkeypatch.setattr(module, "VocabParallelEmbedding", _StageEmbed)
++    monkeypatch.setattr(
++        module,
++        "make_layers",
++        lambda num_hidden_layers, layer_fn, prefix: (
++            0,
++            num_hidden_layers,
++            torch.nn.ModuleList(),
++        ),
++    )
++    monkeypatch.setattr(
++        module, "GatedResidual", lambda *args, **kwargs: torch.nn.Module()
++    )
++    speculative_config = (
++        None
++        if method is None
++        else SimpleNamespace(
++            method=method,
++            uses_target_hidden_states=uses_target_hidden_states,
++            draft_model_config=SimpleNamespace(
++                may_use_target_embed=may_use_target_embed
++            ),
++        )
++    )
++    return module.Qwen4ExpModel(
++        vllm_config=SimpleNamespace(
++            model_config=SimpleNamespace(
++                hf_text_config=_text_config(), dtype=torch.bfloat16
++            ),
++            parallel_config=ParallelConfig(pipeline_parallel_size=pp_size),
++            cache_config=CacheConfig(),
++            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
++            speculative_config=speculative_config,
++            quant_config=None,
++        )
++    )
++
++
++def _target_stage(model: Qwen4ExpModel) -> torch.nn.Module:
++    """One `Qwen4ExpForCausalLM` pipeline stage, wired just enough to run its
++    checkpoint-name mapping."""
++    stage = torch.nn.Module()
++    stage.model = model
++    stage.hf_to_vllm_mapper = Qwen4ExpForCausalLM.hf_to_vllm_mapper
++    return stage
++
++
++def _loaded_last_stage(monkeypatch) -> tuple[torch.nn.Module, torch.Tensor, set[str]]:
++    """The last pipeline stage of a dflash boot, with its weights loaded.
++
++    Rows carry their own index and the decoy table sits 1000 above them, so a
++    copy taken from the wrong tensor shows up in every assertion on the table.
++    """
++    model = _pp_stage_model(monkeypatch, pp_rank=3)
++    shape = model.embed_tokens.weight.shape
++    target_rows = torch.arange(shape.numel(), dtype=torch.float32).view(
++        shape
++    ) + torch.arange(shape[0], dtype=torch.float32).view(-1, 1)
++    stage = _target_stage(model)
++    loaded = Qwen4ExpForCausalLM.load_weights(
++        stage,
++        [
++            # The same checkpoint ships the MTP head's own table; the target
++            # loader drops it, and this stage must never read it.
++            ("model.language_model.mtp.embed_tokens.weight", target_rows + 1000.0),
++            ("model.language_model.embed_tokens.weight", target_rows),
++        ],
++    )
++    return stage, target_rows, loaded
++
++
++def test_qwen4_exp_hands_the_target_embedding_to_the_drafters_stage(
++    monkeypatch,
++) -> None:
++    """A DFlash draft runs on the last stage and has no embedding of its own, so
++    only that stage needs the target's `embed_tokens` resident."""
++    stages = [_pp_stage_model(monkeypatch, pp_rank=rank) for rank in range(4)]
++
++    assert [isinstance(s.embed_tokens, PPMissingLayer) for s in stages] == [
++        False,
++        True,
++        True,
++        False,
++    ]
++
++
++@pytest.mark.parametrize(
++    "kwargs",
++    [
++        # The served MTP draft builds and loads its own table, so PP=4 with MTP
++        # must keep paying one embedding copy per stage, not two.
++        dict(method="mtp", may_use_target_embed=False),
++        # A ngram draft reads no hidden states, so it never borrows the target.
++        dict(method="ngram", uses_target_hidden_states=False),
++        dict(method=None),
++    ],
++)
++def test_qwen4_exp_keeps_the_extra_embedding_off_other_boots(
++    monkeypatch, kwargs
++) -> None:
++    """The last stage stays light unless a drafter declares the dependency."""
++    model = _pp_stage_model(monkeypatch, pp_rank=3, **kwargs)
++
++    assert isinstance(model.embed_tokens, PPMissingLayer)
++
++
++def test_qwen4_exp_names_the_dflash_draft_embedding_dependency() -> None:
++    """The registry flag the allocation reads is the one the DFlash draft sets."""
++    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
++    from vllm.model_executor.models.registry import _ModelInfo
++    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
++
++    assert _ModelInfo.from_model_cls(DFlash2Qwen3ForCausalLM).may_use_target_embed
++    assert DFlashSpeculatorConfig.uses_target_hidden_states
++
++
++def test_qwen4_exp_last_stage_embedding_loads_the_target_rows(monkeypatch) -> None:
++    """The stage-3 table is filled with the target's own embedding rows under
++    the checkpoint name, so the drafter can borrow real values."""
++    stage, target_rows, loaded = _loaded_last_stage(monkeypatch)
++
++    torch.testing.assert_close(stage.model.embed_tokens.weight, target_rows)
++    assert "model.embed_tokens.weight" in loaded
++    assert not [name for name in loaded if "mtp" in name]
++
++
++def test_qwen4_exp_last_stage_embedding_reaches_the_drafter(monkeypatch) -> None:
++    """The boot blocker: on stage 3 of 4 the draft must end up reading the
++    target embedding instead of raising in `maybe_share_target_embed`."""
++    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
++    from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
++
++    stage, target_rows, _ = _loaded_last_stage(monkeypatch)
++    target_inner = stage.model
++    monkeypatch.setattr(
++        "vllm.v1.worker.gpu.spec_decode.eagle.utils.in_single_pp_stage", lambda: False
++    )
++    draft = DFlash2Qwen3ForCausalLM.__new__(DFlash2Qwen3ForCausalLM)
++    draft_inner = torch.nn.Module()
++    draft_inner.embed_tokens = _StageEmbed(*target_rows.shape)
++
++    maybe_share_target_embed(draft, draft_inner, target_inner)
++
++    assert draft_inner.embed_tokens is target_inner.embed_tokens
++    torch.testing.assert_close(draft_inner.embed_tokens.weight, target_rows)
++
++
+ def test_qwen4_exp_pp_int8_hop_leaves_aux_states_unquantized() -> None:
+     """The int8 handoff compresses hidden_states only; a stage-end tap travels
+     beside it at full width and dtype, so the drafter never sees a quantized
+-- 
+2.55.0
+
