@@ -1,7 +1,7 @@
 From c18b355cf9feae87e7d163e2e6843fba443c0e87 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:24:13 +0100
-Subject: [PATCH 1/9] [Spec Decode][Qwen4Exp] Allow a DFlash drafter in the
+Subject: [PATCH 01/10] [Spec Decode][Qwen4Exp] Allow a DFlash drafter in the
  method gate
 
 Qwen4Exp's config gate rejected every speculative method outside MTP and
@@ -82,7 +82,7 @@ index e620b13252..eefa9c35f0 100644
 From 64bc90475013efdb06661ab6a4d78f6a040f8894 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:26:12 +0100
-Subject: [PATCH 2/9] [Spec Decode][Qwen4Exp] Capture the HC-boundary states
+Subject: [PATCH 02/10] [Spec Decode][Qwen4Exp] Capture the HC-boundary states
  DFlash drafts from
 
 DFlash is trained on completed target layer outputs with the
@@ -452,7 +452,7 @@ index fca0f72e63..f6cbdc0dd1 100644
 From c103f08705679e59e212be9c7f7ac0f69be829d3 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:28:43 +0100
-Subject: [PATCH 3/9] [Spec Decode][Qwen4Exp] Relay aux hidden states over
+Subject: [PATCH 03/10] [Spec Decode][Qwen4Exp] Relay aux hidden states over
  pipeline parallel
 
 The generic aux-state relay puts each stage's taps into the handoff and
@@ -585,7 +585,7 @@ index f6cbdc0dd1..17f3c764bb 100644
 From 84dd683cc66ea122684e78bb68225c6accf8bab6 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:33:16 +0100
-Subject: [PATCH 4/9] [Bugfix][Spec Decode] Keep HC-residual widening off
+Subject: [PATCH 04/10] [Bugfix][Spec Decode] Keep HC-residual widening off
  aux-state drafters
 
 DraftModelSpeculator sized its hidden buffers from the target's
@@ -691,7 +691,7 @@ index 8ce2229fcd..cbdc5cdbef 100644
 From b6e69b28f13549416004c369beb211945fdfe940 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 02:47:45 +0100
-Subject: [PATCH 5/9] [Test][Qwen4Exp] Pin the aux hidden state interface the
+Subject: [PATCH 05/10] [Test][Qwen4Exp] Pin the aux hidden state interface the
  pipeline gate reads
 
 supports_eagle3 was already true through the Qwen3.5 base while no
@@ -739,8 +739,8 @@ index cc2ecb4598..5cc2dcd792 100644
 From 75b50e20e9b4f200324741d95c528b34cdd5151d Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:27:09 +0100
-Subject: [PATCH 6/9] [Test][Qwen4Exp] Pin aux hidden states clear of the int8
- pipeline hop
+Subject: [PATCH 06/10] [Test][Qwen4Exp] Pin aux hidden states clear of the
+ int8 pipeline hop
 
 The stage-end tap is packed into the handoff while only hidden_states
 passes through the int8 quantizer, which is what keeps the drafter's
@@ -795,7 +795,7 @@ index 5cc2dcd792..3f80f7f6e5 100644
 From c59ef5e62053bbaeb639afe2ba6c7ce07f7f7b71 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:36:03 +0100
-Subject: [PATCH 7/9] [Qwen4Exp] Keep the aux capture's layer parameter as
+Subject: [PATCH 07/10] [Qwen4Exp] Keep the aux capture's layer parameter as
  nn.Module
 
 A precise Qwen4ExpDecoderLayer annotation only moved the error: the layer
@@ -853,8 +853,8 @@ index 17f3c764bb..adae7a80d1 100644
 From dfd45a5690b91eb0b215b96e0bfe01cbbeb9b8dd Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 04:11:26 +0100
-Subject: [PATCH 8/9] [Bugfix][Spec Decode][Qwen4Exp] Give the drafter's stage
- the embedding
+Subject: [PATCH 08/10] [Bugfix][Spec Decode][Qwen4Exp] Give the drafter's
+ stage the embedding
 
 The first GPU boot of the DFlash2 drafter died on Worker_PP3 inside
 load_dflash_model: "DFlash2Qwen3ForCausalLM needs the target input
@@ -937,7 +937,7 @@ index adae7a80d1..83b1e448b2 100644
 From ebd07a381128976a2f02b1621f61840d4bd70387 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 04:14:25 +0100
-Subject: [PATCH 9/9] [Test][Qwen4Exp] Pin the embedding a last-stage DFlash
+Subject: [PATCH 09/10] [Test][Qwen4Exp] Pin the embedding a last-stage DFlash
  draft borrows
 
 Build the decoder the way each of four pipeline workers builds it and
@@ -1149,6 +1149,41 @@ index 3f80f7f6e5..b95b859200 100644
  def test_qwen4_exp_pp_int8_hop_leaves_aux_states_unquantized() -> None:
      """The int8 handoff compresses hidden_states only; a stage-end tap travels
      beside it at full width and dtype, so the drafter never sees a quantized
+-- 
+2.55.0
+
+From dd46c77689945193d3b84fa86dd81e7b88e20b7c Mon Sep 17 00:00:00 2001
+From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:18:15 +0100
+Subject: [PATCH 10/10] [Qwen4Exp] Let every worker report the drafter
+ embedding keep
+
+The line announcing the extra 1.18 GiB input embedding a drafter's stage
+loads rides the default scope="local" of info_once, which gates on
+is_local_first_rank. It sits behind `if not first_rank`, and on a
+single-node boot local rank 0 is stage 0, so the only worker allowed to
+speak is the one that took the other branch: Worker_PP3 never reported
+the copy it had just paid for.
+
+scope="process" is what the in-tree per-worker notices use for this
+shape, so the keep now shows once per worker process beside the weight
+load that costs it.
+---
+ vllm/models/qwen4_exp/nvidia/model.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 83b1e448b2..fe6ddce334 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -513,6 +513,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
+                     self.embed_tokens.weight.numel()
+                     * self.embed_tokens.weight.element_size()
+                     / 2**30,
++                    scope="process",
+                 )
+         else:
+             self.embed_tokens = PPMissingLayer()
 -- 
 2.55.0
 

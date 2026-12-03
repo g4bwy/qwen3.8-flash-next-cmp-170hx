@@ -3,9 +3,9 @@
 Feature: replace the MTP-4 head with `incoai/Qwen3.8-Flash-Next-DFlash2`, a
 block-diffusion drafter that reads five fused hidden states taken at the target's
 hyper-connection boundaries. Patch series:
-`experiments/0017-dflash2-support.patch` (9 commits, 598 insertions, 9 deletions,
+`experiments/0017-dflash2-support.patch` (10 commits, 599 insertions, 9 deletions,
 4 files). Lab branch `dflash2-lab` in `/home/gab/test/wt-dflash`, tip
-`ebd07a3811`, tree `6ce50e5b2d043cabf2eb001656f3dbcc7184c7d3`, based on the
+`dd46c77689`, tree `964fd87bd9bd9c7b80db9cd7140883051abaae37`, based on the
 certified dev95 tip `bb199515da`.
 
 Status: one GPU boot attempted, failed in `load_model` on Worker_PP3, fixed by
@@ -32,8 +32,9 @@ measurement.
    whether the drafter reads aux hidden states at all. Qwen4Exp answers the MTP
    residual hook for every method while only allocating the buffer for MTP, so a
    DFlash draft on an HC target asked for four times the width it reads.
-5. `qwen4_exp/nvidia/model.py` (patch 8): the last pipeline stage builds a real
-   `embed_tokens` when the drafter borrows it. See the next section.
+5. `qwen4_exp/nvidia/model.py` (patches 8 and 10): the last pipeline stage builds
+   a real `embed_tokens` when the drafter borrows it, and every worker reports
+   the keep. See the next section.
 6. `tests/models/qwen4_exp/test_config.py` (patches 5, 6 and 9): 17 new CPU tests
    (140 s file), for the stage taps, the relay, and the embedding route. One pins
    a stage-end tap to bf16 while `hidden_states` goes through the int8 hop, which
@@ -141,8 +142,9 @@ or above; it passes config validation and dies in KV-cache setup.
 
 ## What CPU testing proves, and what it cannot
 
-Passed: the 9-commit series `git am --keep-non-patch`es onto `bb199515da` to tree
-`6ce50e5b2d043cabf2eb001656f3dbcc7184c7d3`, byte-identical to the lab branch;
+Passed: the 10-commit series `git am --keep-non-patch`es onto `bb199515da` to tree
+`964fd87bd9bd9c7b80db9cd7140883051abaae37`, byte-identical to the lab branch
+(commit-for-commit, not just at the tip);
 `tests/models/qwen4_exp/test_config.py` 48 passed (24 on the base tree);
 `tests/models/qwen4_exp/` 162 passed, which is the base tree's 138 plus the 24
 branch-only names. The CPU path list (`tests/models/qwen4_exp/`,
@@ -218,9 +220,14 @@ Lines to watch in the boot log, in order:
    Worker_PP3. Absent means the +1 offset or `dflash_config` did not survive
    config adaptation.
 3. `Qwen4Exp keeps the target input embedding on this pipeline stage for the
-   drafter (1.18 GiB)` on Worker_PP3 only (`nvidia/model.py:511`, one line per
-   process). This is the new gate for patch 8: it prints exactly when the last
-   stage built the table, and it must NOT appear on a `SPEC=mtp` boot.
+   drafter (1.18 GiB)` on Worker_PP3 (`nvidia/model.py:510`, one line per
+   process). This is the new gate for patch 8: it prints exactly when a stage
+   built the table, and it must NOT appear on a `SPEC=mtp` boot. Patch 10 is
+   what makes it printable at all: the call carried the default `scope="local"`
+   of `info_once`, which gates on `is_local_first_rank`, while the call sits
+   behind `if not first_rank`, and local rank 0 on a single-node boot is stage 0.
+   Under that scope the line could never reach a log, so a missing line proved
+   nothing about patch 8.
 4. Worker_PP3 reaches `Model loading took ... GiB memory and ... seconds` with no
    `needs the target input embedding` above it. That pair is the difference
    between boot 1 and this one: the draft's own checkpoint page drop (`Dropped
@@ -254,8 +261,9 @@ Lines to watch in the boot log, in order:
 
 ### Re-boot delta after boot 1
 
-Boot 1 deployed tree `c59ef5e6`. The fix adds `dfd45a5690` (code) and `ebd07a3811`
-(tests), so the delta is `c59ef5e6..ebd07a3811`, two commits, both pure Python:
+Boot 1 deployed tree `c59ef5e6`. The fix adds `dfd45a5690` (code), `ebd07a3811`
+(tests) and `dd46c77689` (the log scope of gate line 3 above), so the delta is
+`c59ef5e6..dd46c77689`, three commits, all pure Python:
 
 ```bash
 git -C /home/gab/test/wt-dflash bundle create /tmp/dflash2-embed.bundle \
@@ -264,11 +272,13 @@ scp /tmp/dflash2-embed.bundle vllm@10.0.3.245:/tmp/
 ```
 
 Then on the box, in the stack's vllm tree, fetch and fast-forward the throwaway
-`dflash-lab` ref to `ebd07a3811`, and check the tree hash before deploying:
+`dflash-lab` ref to `dd46c77689`, and check the tree hash before deploying:
 `git rev-parse 'HEAD^{tree}'` must read
-`6ce50e5b2d043cabf2eb001656f3dbcc7184c7d3`. The full regenerated series
-(`experiments/0017-dflash2-support.patch`, 9 commits, `git am --keep-non-patch`
-on `bb199515da`) lands the same tree, so either path is fine; nothing else
+`964fd87bd9bd9c7b80db9cd7140883051abaae37`. The full regenerated series
+(`experiments/0017-dflash2-support.patch`, 10 commits, `git am --keep-non-patch`
+on `bb199515da`) lands the same tree, so either path is fine; for a boot already
+at `ebd07a3811` the one-commit transfer is
+`/tmp/dflash2-logfix-ebd07a3811..dd46c77689.bundle`; nothing else
 changed, so keep the same `SPEC=dflash DFLASH_K=4` boot and the same
 `~/models/Qwen3.8-Flash-Next-DFlash2` weights.
 
