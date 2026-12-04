@@ -1,0 +1,28 @@
+{
+  "source": "0005B fire 2 re-anchor-v2, counter tip 55caef5ca1, shipped launch config, one cold boot per draw, integrated estimator deciding",
+  "rows": "logs/smoke-container/0005B/f2-reanchor/rows.tsv",
+  "labels": "^R[1-6]$",
+  "column_map": "33=interval route over the 5 s pool series, 36=bench route over the 0.5 s series, 29=legacy best-window cycleC",
+  "metrics": {
+    "n7.cycle_int_ms": {"n": 3, "values": [42.51,42.99,46.81], "median": 42.9900, "ci95": [42.5100, 46.8100], "ci_half_width_pct": 5.001, "min_claimable_effect_pct": 10.002, "spread_pct": 9.7498},
+    "n7.cycle_int_ms_bench": {"n": 3, "values": [42.336,42.987,46.809], "median": 42.9870, "ci95": [42.3360, 46.8090], "ci_half_width_pct": 5.203, "min_claimable_effect_pct": 10.405, "spread_pct": 10.1558},
+    "n7.cycle_ms_legacy_cycleC": {"n": 3, "values": [42.21,42.04,46.74], "median": 42.2100, "ci95": [42.0400, 46.7400], "ci_half_width_pct": 5.567, "min_claimable_effect_pct": 11.135, "spread_pct": 10.7642},
+    "n7.ttft": {"n": 3, "values": [266,264.4,261.6], "median": 264.4000, "ci95": [261.6000, 266.0000], "ci_half_width_pct": 0.832, "min_claimable_effect_pct": 1.664, "spread_pct": 1.6667},
+    "n7.wall": {"n": 3, "values": [348.3,347.3,344.1], "median": 347.3000, "ci95": [344.1000, 348.3000], "ci_half_width_pct": 0.605, "min_claimable_effect_pct": 1.209, "spread_pct": 1.2119},
+    "n7.in": {"n": 3, "values": [13267,13304,13429], "median": 13304.0000, "ci95": [13267.0000, 13429.0000], "ci_half_width_pct": 0.609, "min_claimable_effect_pct": 1.218, "spread_pct": 1.2150},
+    "n7.accwin": {"n": 3, "values": [4.99,4.98,4.87], "median": 4.9800, "ci95": [4.8700, 4.9900], "ci_half_width_pct": 1.205, "min_claimable_effect_pct": 2.410, "spread_pct": 2.4259},
+    "n7.acc": {"n": 3, "values": [4.96,4.95,4.83], "median": 4.9500, "ci95": [4.8300, 4.9600], "ci_half_width_pct": 1.313, "min_claimable_effect_pct": 2.626, "spread_pct": 2.6459},
+    "n7.tok_per_cycle": {"n": 3, "values": [35,34.9,34.6], "median": 34.9000, "ci95": [34.6000, 35.0000], "ci_half_width_pct": 0.573, "min_claimable_effect_pct": 1.146, "spread_pct": 1.1483},
+    "n7.noop_share": {"n": 3, "values": [0.485,0.487,0.31], "median": 0.4850, "ci95": [0.3100, 0.4870], "ci_half_width_pct": 18.247, "min_claimable_effect_pct": 36.495, "spread_pct": 41.4197},
+    "c1.cycle_int_ms": {"n": 3, "values": [24.77,24.79,24.29], "median": 24.7700, "ci95": [24.2900, 24.7900], "ci_half_width_pct": 1.009, "min_claimable_effect_pct": 2.019, "spread_pct": 2.0311},
+    "c1.cycle_int_ms_bench": {"n": 3, "values": [24.731,24.746,24.275], "median": 24.7310, "ci95": [24.2750, 24.7460], "ci_half_width_pct": 0.952, "min_claimable_effect_pct": 1.904, "spread_pct": 1.9159},
+    "c1.cycle_ms_legacy_cycleC": {"n": 3, "values": [24.53,24.41,23.91], "median": 24.4100, "ci95": [23.9100, 24.5300], "ci_half_width_pct": 1.270, "min_claimable_effect_pct": 2.540, "spread_pct": 2.5532},
+    "c1.ttft": {"n": 3, "values": [67.2,67.5,67.3], "median": 67.3000, "ci95": [67.2000, 67.5000], "ci_half_width_pct": 0.223, "min_claimable_effect_pct": 0.446, "spread_pct": 0.4455},
+    "c1.wall": {"n": 3, "values": [87.7,87.9,88.1], "median": 87.9000, "ci95": [87.7000, 88.1000], "ci_half_width_pct": 0.228, "min_claimable_effect_pct": 0.455, "spread_pct": 0.4551},
+    "c1.in": {"n": 3, "values": [11244,11208,11188], "median": 11208.0000, "ci95": [11188.0000, 11244.0000], "ci_half_width_pct": 0.250, "min_claimable_effect_pct": 0.500, "spread_pct": 0.4994},
+    "c1.accwin": {"n": 3, "values": [4.97,4.98,4.76], "median": 4.9700, "ci95": [4.7600, 4.9800], "ci_half_width_pct": 2.213, "min_claimable_effect_pct": 4.427, "spread_pct": 4.4867},
+    "c1.acc": {"n": 3, "values": [4.96,4.97,4.76], "median": 4.9600, "ci95": [4.7600, 4.9700], "ci_half_width_pct": 2.117, "min_claimable_effect_pct": 4.234, "spread_pct": 4.2886},
+    "c1.tok_per_cycle": {"n": 3, "values": [5,4.9,4.8], "median": 4.9000, "ci95": [4.8000, 5.0000], "ci_half_width_pct": 2.041, "min_claimable_effect_pct": 4.082, "spread_pct": 4.0816},
+    "c1.noop_share": {"n": 3, "values": [0.75,0.75,0.75], "median": 0.7500, "ci95": [0.7500, 0.7500], "ci_half_width_pct": 0.000, "min_claimable_effect_pct": 0.000, "spread_pct": 0.0000}
+  }
+}

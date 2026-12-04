@@ -1,0 +1,10 @@
+{
+  "source": "step 0 re-integration of archived pool series (no box minutes)",
+  "series": "logs/smoke-container/0005B/step0/step0-integrated.tsv",
+  "coverage_note": "a series integrates only where the tree published zero_token_steps_total; the surviving ones come from different campaigns and trees, so the spread below is not a same-config control cloud",
+  "attribution": {"167402": "A1 arm1 identity boot (labelled file)", "180901": "the last counter C1 draw, B5-c1 by STATUS mtime", "167401": "the shipped B7 draw, no step counter, not integrable", "167333": "0004 session 4 T4 counter boot", "167334": "0004 session 4 T5 probe boot", "167341": "0004 session 5 U2 arm B boot"},
+  "shapes": {
+    "c7": {"n": 4, "salts": [167333,167334,167341,167402], "integrated_ms": [43.07,45.09,43.04,43.03], "median_ms": 43.0550, "ci95_ms": [43.0300, 45.0900], "ci_half_width_pct": 2.392, "min_claimable_effect_pct": 4.785, "spread_pct": 4.729, "single_sample_ms": [42.98,44.16,41.83,41.87], "mean_single_sample_bias_pct": -1.95},
+    "c1": {"n": 2, "salts": [180812,180901], "integrated_ms": [24.88,24.71], "median_ms": 24.7950, "ci95_ms": [24.7100, 24.8800], "ci_half_width_pct": 0.343, "min_claimable_effect_pct": 0.686, "spread_pct": 0.686, "single_sample_ms": [24.64,24.93], "mean_single_sample_bias_pct": -0.03}
+  }
+}
