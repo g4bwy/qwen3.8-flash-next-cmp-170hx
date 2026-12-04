@@ -103,6 +103,10 @@ This endpoint serves the reasoning of every agent working on it. Consequences:
    `systemctl --user show --value -p MainPID qwen38-fn.service`. The 2026-12-03
    verification command that read the wrong /proc/environ was pgrep -f head -1 matching
    its own ssh shell.
+7. ZERO TURNS between firing a campaign and the tool returning: your polling is a
+   second tenant inside the measurement (0005B night 2: an agent turn entered a
+   conc-1 cell - maxrun=2, 681k cached tokens, acc 3.07 - and the guards voided the
+   draw). Fire, wait for the blocking return, then collect.
 
 ## Failure playbook
 - Deploy failed -> auto-rollback fires: verify the rolled-back boot against the
