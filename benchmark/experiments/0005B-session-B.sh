@@ -48,8 +48,15 @@
 #             --fire 1'
 # Modes: --step0 <dir> (no box: re-integrate a directory of pool CSVs),
 #   --selftest (read-only look at the current boot), --cellstub (estimator, row
-#   parse, gate and verdict math on fake data, no endpoint), --fire 1|2|all,
-#   --boots <list> to subset R1..R6.
+#   parse, gate and verdict math on fake data, no endpoint), --fire 1|2|3|4|5|all,
+#   --boots <list> to subset R1..R6, P1, S1, P3.
+#
+# FIRE 5 (label P3, one arm P2048 boot, night 3): the n=3 completion of the deciding
+#   set. Identity gates, then one accept_window content sanity on its own fresh salt
+#   (205300), then the single cold C1 draw at 180910, the salt fire 3 voided, paired
+#   against the fire-2 control R6.
+# sicko:keep Fire 5 carries no quality suite and no n7 leg: both were settled on the P1
+# sicko:keep boot, and one content sensitivity reported twice at one salt is a finding.
 
 set -uo pipefail
 PATH=/usr/local/bin:/usr/bin:/bin:$PATH
@@ -145,6 +152,15 @@ RPC_TIMEOUT_CENSUS=600000
 SHIP_EFFECT_PCT=2.8
 INT8_GEMM_RE='cutlass.*signed char|cutlass_scaled_mm|scaled_mm.*s8'
 INT8_QUANT_RE='dynamic_scaled_int8_quant_kernel|scaled_int8_quant'
+
+# Night 3 (fire 5): the n=3 completion. One arm-P boot, one content-sanity
+# accept_window, then the single C1 draw at the salt fire 3 voided, paired against R6.
+BOOT_PLAN+=("P3=c1:180910")
+P3_SALT=180910
+P3_CTL=R6
+P3_ARM_LABEL=P3
+ACCWIN_SALT_C=205300
+FIRE5_SOFT_CAP=1500
 
 case ${1:-} in
   --cellstub | --step0 | --reindex) ;;
@@ -1564,6 +1580,110 @@ night2_preflight() {
   return 0
 }
 
+# sicko:keep fire5 (night 3) completes arm P's deciding set at n=3 on ONE arm boot: the
+# sicko:keep identity gates, then a content-sanity accept_window on its own fresh salt
+# sicko:keep (accept_window parks a ~1M prompt in the prefix cache, so it never runs at the
+# sicko:keep paired cell salt), then the single C1 draw at the salt fire 3 voided. A second
+# sicko:keep void at that salt on an arm boot is reported as arm-dependent content
+# sicko:keep sensitivity, not redrawn.
+accwin_mean() {
+  grep -m1 '^MEAN' "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1
+}
+
+tau_stop_hit() {
+  local v=${1:-}
+  [[ -n $v ]] || return 0
+  awk -v x="$v" -v s="$TAU_STOP" 'BEGIN { exit !(x < s) }'
+}
+
+# sicko:keep paired_c1_table <dir> <arm-label> <salt:ctl>...: the SPEC 8.1 delta table, one
+# sicko:keep row per pair, read out of $ROWS by boot label so a one-cell fire and a four-cell
+# sicko:keep fire write the same artifact. A void row (flags not ok) reads na, never zero.
+paired_c1_table() {
+  local dir=$1 alabel=$2; shift 2
+  local out=$dir/paired-c1-$alabel.tsv pair arm ctl a c ia ic ca cc d ad id cd
+  {
+    printf 'salt\tarm_ctl\tttft_arm\tttft_ctl\tttft_delta_pct\tin_arm\tin_ctl\tin_delta_pct\tcycleint_arm\tcycleint_ctl\tcycleint_delta_pct\tarm_flags\n'
+    for pair in "$@"; do
+      arm=${pair%%:*}; ctl=${pair##*:}
+      a=$(awk -F'\t' -v l="$alabel" -v s="$arm" 'NR>1 && $1==l && $2==s && $4=="c1" && $37=="ok" {print $8+0}' "$ROWS" | tail -1)
+      c=$(awk -F'\t' -v x="$ctl" 'NR>1 && $1==x && $4=="c1" && $37=="ok" {print $8+0}' "$ROWS" | tail -1)
+      ia=$(awk -F'\t' -v l="$alabel" -v s="$arm" 'NR>1 && $1==l && $2==s && $4=="c1" && $37=="ok" {gsub(",","");print $11+0}' "$ROWS" | tail -1)
+      ic=$(awk -F'\t' -v x="$ctl" 'NR>1 && $1==x && $4=="c1" && $37=="ok" {gsub(",","");print $11+0}' "$ROWS" | tail -1)
+      ca=$(awk -F'\t' -v l="$alabel" -v s="$arm" 'NR>1 && $1==l && $2==s && $4=="c1" && $37=="ok" {print $33+0}' "$ROWS" | tail -1)
+      cc=$(awk -F'\t' -v x="$ctl" 'NR>1 && $1==x && $4=="c1" && $37=="ok" {print $33+0}' "$ROWS" | tail -1)
+      d=$(awk -F'\t' -v l="$alabel" -v s="$arm" 'NR>1 && $1==l && $2==s {print $37}' "$ROWS" | tail -1)
+      ad=$(awk -v p="${a:-0}" -v q="${c:-0}" 'BEGIN{if(p>0&&q>0)printf "%+.3f",(p-q)*100/q; else print "na"}')
+      id=$(awk -v p="${ia:-0}" -v q="${ic:-0}" 'BEGIN{if(p>0&&q>0)printf "%+.3f",(p-q)*100/q; else print "na"}')
+      cd=$(awk -v p="${ca:-0}" -v q="${cc:-0}" 'BEGIN{if(p>0&&q>0)printf "%+.3f",(p-q)*100/q; else print "na"}')
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$arm" "$ctl" "${a:-na}" "${c:-na}" "$ad" "${ia:-na}" "${ic:-na}" "$id" \
+        "${ca:-na}" "${cc:-na}" "$cd" "${d:-absent}"
+    done
+  } > "$out"
+  printf '%s\n' "$out"
+}
+
+fire5() {
+  local rc=0 f5dir aw flags cell_acc p3_table
+  f5dir=$OUT/f5-p3-$P3_SALT; mkdir -p "$f5dir"
+  SOFT_CAP=$FIRE5_SOFT_CAP
+  st PHASE 0 "fire 5 (n=3 completion): $CT_SHA plus the two-line drop-in, one boot, the content sanity, then the one $P3_SALT cell paired against $P3_CTL"
+
+  salt_audit fire5-fresh "$ACCWIN_SALT_C:1" \
+    || { st FIRE5-ABORT 1 "the content-sanity salt intersects a salt the box spent in the last 24 h"; return 1; }
+  dropin_write || { st FIRE5-ABORT 1 "the drop-in could not be written; nothing boots"; return 1; }
+
+  st BOOT-START-P3 0 "sha=$CT_SHA tree=$CT_TREE mode=arm-p2048 drop-in=arm+min_m($MIN_M_ARM)"
+  DEPLOYING=1
+  if ! deploy "$CT_SHA" "$CT_TREE" "$P3_ARM_LABEL" arm-p2048; then
+    DEPLOYING=0
+    st FIRE5-ABORT 1 "the arm-P boot did not come up clean or failed its identity gate; see $OUT/deploy-$P3_ARM_LABEL.log and boot-$P3_ARM_LABEL.txt"
+    dropin_remove
+    return 1
+  fi
+  DEPLOYING=0
+
+  claim_sites_eq "$OUT/boot-$P3_ARM_LABEL.txt" || { st FIRE5-ABORT 1 "G1 claim-site check failed on the P3 boot"; dropin_remove; return 1; }
+  g10 "$OUT/boot-$P3_ARM_LABEL.txt" || { st FIRE5-ABORT 1 "G10 failed on the P3 boot; a captured graph could bake the branch"; dropin_remove; return 1; }
+  grep -q 'max_num_batched_tokens=9728' "$OUT/boot-$P3_ARM_LABEL.txt" || { st FIRE5-ABORT 1 "banner 9728 missing on the P3 boot"; dropin_remove; return 1; }
+  st G1-GATE-OK 0 "P3 arm boot clean: $(grep -m1 -oE 'quant_env_state=.*' "$OUT/boot-$P3_ARM_LABEL.txt") | $(grep -m1 'group_sizes=' "$OUT/boot-$P3_ARM_LABEL.txt") | pool=$(grep -m1 -oE 'pool_tokens=[0-9,]+' "$OUT/boot-$P3_ARM_LABEL.txt")"
+  idle_gate pre-P3 || { st FIRE5-ABORT 1 "endpoint not idle on the arm boot: another tenant"; rc=1; dropin_remove; return 1; }
+
+  accept_window AW3 "$ACCWIN_SALT_C" || { st FIRE5-ABORT 1 "the content-sanity accept_window did not complete"; rc=1; dropin_remove; return 1; }
+  aw=$(accwin_mean "$OUT/accwin-AW3.log")
+  st TAU-F5 0 "content-sanity accept_window mean=${aw:-absent} salt=$ACCWIN_SALT_C stop=$TAU_STOP floor=$TAU_FLOOR control=$TAU_CONTROL; a boot under the stop spends no cell"
+  if tau_stop_hit "$aw"; then
+    st FIRE5-CONTENT-VOID 1 "the content sanity read ${aw:-absent}, under the $TAU_STOP hard stop; the $P3_SALT draw is not spent"
+    cp -f "$OUT/accwin-AW3.log" "$OUT/boot-$P3_ARM_LABEL.txt" "$f5dir/" 2>/dev/null
+    dropin_remove
+    return 2
+  fi
+
+  st SALT-PAIR 0 "re-drawing the paired salt $P3_SALT on the arm boot by design; $P3_CTL is the fire-2 control at the same salt"
+  idle_gate pre-$P3_SALT || { st FIRE5-ABORT 1 "endpoint not idle before the $P3_SALT draw: another tenant"; rc=1; dropin_remove; return 1; }
+  _cell "$P3_ARM_LABEL" "$P3_SALT" arm-p2048 c1 "$C1_FILLS" "$C1_CONC" "$DEC" 1 || rc=1
+
+  flags=$(awk -F'\t' -v l="$P3_ARM_LABEL" -v s="$P3_SALT" 'NR>1 && $1==l && $2==s {print $37}' "$ROWS" | tail -1)
+  cell_acc=$(awk -F'\t' -v l="$P3_ARM_LABEL" -v s="$P3_SALT" 'NR>1 && $1==l && $2==s {print $18}' "$ROWS" | tail -1)
+  if [[ ${flags:-absent} == ok ]]; then
+    st F5-DRAW 0 "the $P3_SALT arm draw is valid: flags=ok in-cell accwin=${cell_acc:-absent} accept_window=${aw:-absent}; the deciding set is n=3"
+  else
+    st F5-DRAW-VOID 1 "flags=[$flags] in-cell accwin=${cell_acc:-absent}: salt $P3_SALT voids a second time on an arm boot. Under the salt law that is arm-dependent content sensitivity, so the draw is reported and not redrawn a third time."
+    rc=1
+  fi
+
+  p3_table=$(paired_c1_table "$f5dir" "$P3_ARM_LABEL" "$P3_SALT:$P3_CTL")
+  st PAIRED-P3 0 "wrote $p3_table: $(tail -1 "$p3_table" | tr '\t' ' ')"
+
+  write_sigma "$ROWS" "$f5dir/sigma-$P3_ARM_LABEL.json" "^$P3_ARM_LABEL\$" "0005B fire 5 arm P2048 repeat draw, integrated estimator"
+  cp -f "$OUT/boot-$P3_ARM_LABEL.txt" "$OUT/accwin-AW3.log" "$OUT/c1-$P3_ARM_LABEL-$P3_SALT.log" \
+        "$OUT/pool-$P3_ARM_LABEL-$P3_SALT.csv" "$OUT/cell-$P3_ARM_LABEL-$P3_SALT.json" "$f5dir/" 2>/dev/null
+  dropin_remove
+  st FIRE5-DONE $rc "artifacts=$f5dir draw_flags=${flags:-absent} accept_window=${aw:-absent} el=$(elapsed)s"
+  return $rc
+}
+
 # salt_audit <role> <salt[:width]>...: OPS-AGENT rule 3, fresh salts only. Two draws share
 # prompt bytes only when their seed RANGES intersect: bench.py seeds stream i with
 # salt + i, so the n7 draw at 167403 spent 167403..167409 and the reserved block
@@ -1833,6 +1953,26 @@ if [[ ${1:-} == --cellstub ]]; then
   echo "--- night 2: sigma over arm rows ---"
   write_sigma "$ROWS" "$OUT/sigma-arm.json" '^P1$' "cellstub arm"
   grep -q '"c1.ttft"' "$OUT/sigma-arm.json" && echo "OK: the arm sigma table builds from P1 rows" || echo "BUG: no arm sigma table"
+  echo "--- night 3: the fire-5 content sanity and the single-pair table ---"
+  printf 'trial 1 4.40\ntrial 2 4.44\ntrial 3 4.41\nMEAN 4.417  n=3\n' > "$OUT/accwin-low.log"
+  printf 'trial 1 4.97\ntrial 2 4.96\ntrial 3 4.97\nMEAN 4.966  n=3\n' > "$OUT/accwin-high.log"
+  [[ $(accwin_mean "$OUT/accwin-low.log") == 4.417 ]] && echo "OK: the content-sanity reader takes the MEAN off an accept_window log" || echo "BUG: the accept_window MEAN line did not parse"
+  tau_stop_hit "$(accwin_mean "$OUT/accwin-low.log")" && echo "OK: a 4.417 content sanity is under the 4.6 stop, so fire 5 spends no cell" || echo "BUG: an under-stop boot was allowed to draw"
+  tau_stop_hit "$(accwin_mean "$OUT/accwin-high.log")" || echo "OK: a 4.966 content sanity clears the stop"
+  tau_stop_hit "" && echo "OK: an absent content-sanity read is treated as under the stop" || echo "BUG: a missing MEAN let fire 5 draw blind"
+  cp "$ROWS" "$OUT/rows-n3.tsv"
+  awk -F'\t' 'BEGIN{OFS="\t"} $1=="P1" && $2==180910 { $1="P3"; $8="63.9"; $11="11,640"; $33="24.35"; $37="ok"; print }' "$ROWS" >> "$OUT/rows-n3.tsv"
+  ROWS_KEEP=$ROWS; ROWS=$OUT/rows-n3.tsv
+  p3t=$(paired_c1_table "$OUT" P3 180910:R6)
+  n3d=$(tail -1 "$p3t" | cut -f5)
+  grep -qE '^-5\.[0-9]{2,3}$' <(printf '%s\n' "$n3d") && echo "OK: the fire-5 pair reads arm 63.9 against R6 67.3 as ${n3d}% TTFT" || echo "BUG: the fire-5 pair table did not yield a plausible TTFT delta"
+  n3w=$(tail -1 "$p3t" | awk -F'\t' '{print NF}')
+  [[ $n3w == 12 ]] && echo "OK: the fire-5 pair row carries 12 columns" || echo "BUG: the fire-5 pair row is $n3w columns wide"
+  printf 'P4\t180910\tarm-p2048\tc1\t100\t1\t985,703\t64.0\t64.1\t84.7\t11,274\t47\t199\t208\t4.13\t0\t100\t4.13\t0\t24.75\t2490\t831\t33.9\t0.750\t0.250\t118.04\t1\tyes\t24.55\t5.0\t204.1\t5,173,134\t24.35\t15.1\t2436\t24.35\tacc_len=4.13\thist[1:3]\tgen=204 cycleC=24.55\tint=24.35 int_s=15.1\n' >> "$OUT/rows-n3.tsv"
+  p4t=$(paired_c1_table "$OUT" P4 180910:R6)
+  [[ $(tail -1 "$p4t" | cut -f3) == na && $(tail -1 "$p4t" | cut -f12) == acc_len=4.13 ]] \
+    && echo "OK: an acc_len void reads na in the pair table and names its flag" || echo "BUG: a voided draw entered the paired delta"
+  ROWS=$ROWS_KEEP
   rm -rf "$OUT"; exit 0
 fi
 
@@ -1971,6 +2111,10 @@ if [[ $FIRE == 3 || $FIRE == 4 || $FIRE == all ]]; then
   [[ -s $CORPUS ]] || st PREFLIGHT-ABORT 1 "the capture corpus $CORPUS is missing; fire 3 quality gates have no fixed prompt set"
   night2_preflight
 fi
+if [[ $FIRE == 5 ]]; then
+  night2_preflight
+  [[ -s $OUT/sigma2.json ]] || st PREFLIGHT-WARN 1 "no sigma2.json on disk; the paired read uses the carried R6 row only"
+fi
 if [[ $FIRE == 3 ]]; then
   [[ -s $OUT/sigma2.json ]] || st PREFLIGHT-WARN 1 "no sigma2.json on disk; the paired C1 verdict will read its control rows from rows.tsv only"
 fi
@@ -2010,6 +2154,19 @@ fi
 if [[ $FIRE == 4 || $FIRE == all ]]; then
   [[ $FIRE == all ]] && st FIRE4-PRECHECK 0 "fire 4 runs on the arm tree even after a fire 3 quality abort (census on the same tree is diagnostic)"
   fire4 || rc=1
+fi
+
+# Fire 5 is the night-3 n=3 completion: one arm boot, one content-sanity read, one cell.
+F5RC=0
+if [[ $FIRE == 5 ]]; then
+  want "$P3_ARM_LABEL" || st F5-BOOTS-WARN 1 "--boots does not list $P3_ARM_LABEL; fire 5 reads its plan from BOOT_PLAN and runs the $P3_ARM_LABEL boot anyway"
+  fire5; F5RC=$?
+  (( F5RC == 0 )) || rc=1
+  case $F5RC in
+    0) st F5-VERDICT-HINT 0 "fire 5 clean; recompute the paired median over the night-2 rows plus the $P3_ARM_LABEL row" ;;
+    2) st F5-VERDICT-HINT 1 "fire 5 voided at the content sanity; no draw was spent, n stays 2" ;;
+    *) st F5-VERDICT-HINT 1 "fire 5 spent the draw with a void or a soft miss; read F5-DRAW before touching the verdict" ;;
+  esac
 fi
 
 st PHASE 0 "restore shipped"
