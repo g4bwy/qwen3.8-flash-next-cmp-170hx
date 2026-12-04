@@ -391,10 +391,12 @@ replay is not preserved (7.1), which is a behavioural change in exchange for 5% 
 > **Quality.** Battery, deep battery, 650k long-context, needles and the acceptance window all match
 > shipped. The logprob fingerprint moves no more than the shipped boot moves against itself.
 >
-> **Open before promotion.** One of three paired C1 draws voided at 4.13 acceptance on salt 180910;
-> repeat that draw. Temperature-0 requests do not replay byte-identically (1 of 20 prompts equal,
-> mean common prefix 78 of 528 characters); if any consumer depends on exact replay, that is the
-> blocker, not the speed.
+> **Open before promotion.** The n=3 completion was fired (night 3, boot P3) and the 180910 draw
+> voided a second time, 3.11 acceptance after night 2's 4.13, where shipped reads 4.76 at that salt:
+> n stays 2, the speed claim is unchanged, and what remains open is one arm-dependent content
+> sensitivity (section 11), not one missing draw. Temperature-0 requests do not replay
+> byte-identically (1 of 20 prompts equal, mean common prefix 78 of 528 characters); if any consumer
+> depends on exact replay, that is the blocker, not the speed.
 
 ## 10. Artifacts, night 2
 
@@ -411,3 +413,12 @@ Code: `0005B-session-B.sh` (fire 3, fire 4, `claim_sites_eq`, `battery_confirm`,
 Production after night 2: head `bb199515da2cded0ca8ea3fbe8b90fc1bc2aba5f`, tree `c76a5004b9`, unit
 active, health 200, no drop-in directory, `last_good` on shipped, `zero_token_steps` metric absent as
 it must be on shipped, pool 5,340,298, running 0 waiting 0.
+
+## 11. Addendum, night 3: the n=3 repeat voided again (fire 5, boot P3, `f5-p3-180910/`)
+
+Fire 5 booted the arm with identity exact (five claim sites, `arm=1 min_m=2048`, pool -3.130%, G10) and
+passed a content-sanity `accept_window` of 4.995 on a fresh salt, then voided its one 180910 draw again:
+acceptance 3.11 against night 2's 4.13, on a clean cell (`maxrun=1`, `dcached=400`) where shipped R6 reads
+4.76. Two under-stop arm reads at one salt is arm-dependent content sensitivity, so no third redraw; verdict
+1 stands on n=2 (-5.345% TTFT, +4.423% in-rate); the void row repeats TTFT at -5.349%, and admitting it moves
+the run to verdict 4 on the tau test, which reads acceptance only from rows that passed.
