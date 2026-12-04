@@ -5999,3 +5999,24 @@ Resolved THEORY.md gap 2 by measurement on one candidate boot: n7 runs 2 decode 
 ## 0004 closed: the empty decode slot was an unfilled slot, and 11 streams fill it (2026-12-03)
 
 Arm B of `experiments/0004-unsplit-step-SPEC.md` ran on counts only, and the campaign is now closed with every arm measured: A (depth 3) failed as the phase-latch model predicted, C (the decode-phase fence) delivered its census and lost the wall, D (skip the 1 ms sleep) left the dispatched rate at 93.1 calls/s against 92.94 unpatched, E put the -5.5% on the torch profiler (+8.6% inside its own window) rather than on the probe, and B (launcher `--max-num-seqs 12` plus the `55` lattice entry, 4 extra CUDA graphs) cost 0.335% of pool and 4 s of boot, changed nothing at the shipped C7 shape (preempts 0, TTFT +0.11%, needles 9/9, no-op share 0.500), and at C11 kept 11 residents with 0 preempts, usage 0.92, match 100 and acc 4.96 while the no-op share fell from 0.500 to 0.021 and tokens per cycle rose from 33.4 to 52.5 at an unchanged 44.77 ms cycle. Full tables and the closure memo: `experiments/0004-unsplit-step-FINDINGS.md`; the corrected cycle model and the lever order are in `THEORY.md`. Production unchanged: `bb199515da` (tree `c76a5004b9`), pool 5,340,298, health 200.
+
+## 0005B night 2: int8 dense prefill arm P2048 is a confirmed 5.3% TTFT win (2026-12-04)
+
+Fire 3 booted the counter tip `55caef5ca1` plus the two env lines `VLLM_QWEN4EXP_DENSE_W8A8=1` and
+`..._MIN_M=2048`, and paired each deciding C1 draw by salt against fire 2's control boots:
+cold C1 **TTFT -5.345%** (CI -5.630..-5.060, against a 0.446% minimum claimable effect) and
+**in-rate +4.423%** (floor 0.500%), with C1 integrated cycle ms +0.081% and tok/cycle +1.02%
+(both unchanged within their bands); n7 agrees at -5.83% TTFT and +4.34% in-rate. The predicted
+-4.7% was optimistic, not wrong, and Boot B's -5.3% from 2026-10-23 replicated on a tree two
+months newer. Identity was certified before any draw (five claim sites 39/151, 36/138 x2, 33/128,
+draft 3/14, `arm=1 min_m=2048`) and the arm is proven live rather than merely counted: a profiled
+300k prefill executed **1,911 int8 CUTLASS GEMMs with 1,911 activation quantizations**, which is
+exactly 13 forwards of the claimed 147. Quality held on every pre-registered floor (battery 27/27,
+deep battery 27/27, 650k long-context 1/1, needles 9/9, accept_window 4.977 and 4.989 against a
+4.95 control median, G7 logprob excess -0.008 pp against the arm's own within-boot floor). Cost is
+pool 5,340,298 to 5,173,134 tokens (-3.13%, the int8 copy beside the bf16 one) and no byte-identical
+temperature-0 replay (1 of 20 text-bearing prompts equal), so the arm trades exact greedy
+reproducibility for 5% prefill. Open before promotion: the 180910 paired draw voided at 4.13
+acceptance, leaving n=2, and needs one clean repeat. Production unchanged: `bb199515da` (tree
+`c76a5004b9`), pool 5,340,298, health 200, no drop-in. Full tables and the owner ship package:
+`experiments/0005B-int8-prefill-FINDINGS.md` sections 6 to 9.

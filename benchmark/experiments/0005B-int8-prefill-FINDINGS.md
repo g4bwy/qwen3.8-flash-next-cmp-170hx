@@ -1,8 +1,8 @@
-# 0005B night 1 findings: the estimator, the shipped quality floors, the re-anchor-v2 cloud
+# 0005B findings: the estimator, the shipped quality floors, the re-anchor cloud, arm P2048, the census
 
 Scope of this file: SPEC 6.1 step 0, fire 1 (R005-A2, the shipped G3-G8 quality reference) and
-fire 2 (re-anchor-v2, six control boots read with the integrated-cycle estimator). Fires 3 and 4
-(arm P and the G11 census) are night 2 and are only priced here, not run.
+fire 2 (re-anchor-v2, six control boots read with the integrated-cycle estimator) in sections 1 to
+5. Fires 3 and 4 (arm P and the G11 census) ran on night 2 and are in section 6 onward.
 
 Box time used: fire 1 942 s total, of which 222 s was a first attempt that aborted on a salt-audit
 false positive (3.2) before any cell ran; fire 2 3,143 s across two runs, five boots then the sixth
@@ -239,3 +239,175 @@ Locally: `logs/smoke-container/0005B/step0/` (nine archived series, `step0-integ
 Production after both fires: head `bb199515da2cded0ca8ea3fbe8b90fc1bc2aba5f`, tree `c76a5004b9`,
 unit active, health 200, no drop-in directory, `last_good` on shipped, `zero_token_steps` metric
 absent as it must be on shipped, pool 5,340,298, running 0 waiting 0.
+
+# Night 2: arm P2048 (fire 3) and the G11 census (fire 4)
+
+Box time: fire 3 1,830 s on the run that counts, plus two earlier runs of the same boot (1,212 s
+aborted on a battery read that would not reproduce, 1,924 s lost to a row-width bug), fire 4 547 s,
+and one restore per fire. The arm booted four times in total. Production ended shipped-clean.
+
+## 6. Fire 4 first, because it is the cheapest decisive read
+
+The census booted the arm tree with `PROF=1` and `VLLM_RPC_TIMEOUT=600000` in the drop-in, ran one
+cold prefill at 300k depth, and read the four per-rank chrome traces. Identity on that boot was the
+same as the speed boot: five claim sites `3/14 33/128 36/138 36/138 39/151`, `arm=1 min_m=2048`,
+pool 5,173,134 (-3.130%, inside the SPEC 5.4 band), 185 s.
+
+| read | value |
+|---|---|
+| window | 296,742 prompt tokens, 29.34 s of device time over 4 ranks |
+| `cutlass::Kernel2<...DefaultGemmWithVisitor<signed char...>` | **1,911 calls**, 2,541.9 ms |
+| `vllm::dynamic_scaled_int8_quant_kernel` | **1,911 calls**, 130.4 ms |
+| G11 verdict | **LIVE**, one quant per GEMM, 1:1 |
+
+The int8 branch executed 1,911 times inside a real prefill, and 1,911 is exactly 13 x 147, where
+39+36+36+33+3 = 147 is the claimed GEMM count per forward. So the census counted 13 forwards of the
+full claimed set rather than merely finding the kernel nonzero. Session A's failure mode, caches built and 0 of
+147 wired, is excluded on this tree. No timing claim is read from a profiled boot.
+
+## 7. Fire 3: the boot, the gates, the quality suite
+
+`55caef5ca1` plus the two-line drop-in, read as `arm=1 min_m=2048`. Boot 185 s (control band
+185-189 s). Five claim sites exactly as certified. Pool 5,173,134 = -3.130%, inside -2.4..-3.6%.
+`max_num_batched_tokens: 9728`, block 3232, groups `(3232, 3232, 3232, 3232, 8, 3232)`, G10
+`8 x 5 = 40 < 2048`, 0 ERROR, 0 Traceback, no tier T2 line.
+
+Quality, read against section 2 before any speed cell:
+
+| gate | shipped reference | arm P2048 | result |
+|---|---|---|---|
+| G3 battery | 27/27 | 27/27 | pass |
+| G3-deep (4k) | 27/27 | 27/27 | pass |
+| G4 long_context 650k | 1/1 | 1/1 | pass |
+| G5 needles | ok=9 bad=0 | ok=9 bad=0, cold 3/3 | pass |
+| G7 top-1 flips | floor 6.522% | own floor 6.612%, vs shipped 6.604% | excess -0.008 pp |
+| G7 union KL | mean 0.07124 | own 0.07051, vs shipped 0.07620 | at the floor |
+| G8 greedy vs shipped | - | 1 of 20 text-bearing prompts equal | see 7.1 |
+| G6 accept_window x2 | control median 4.95 | 4.977, 4.989 | both above 4.85 |
+
+The G7 excess is the SPEC 8 test and it passes with margin to spare: the arm differs from shipped by
+less than the shipped boot differs from itself. That is the expected signature, because `apply()`
+takes the int8 branch only at `x.shape[0] >= 2048` and falls through to the same bf16 GEMM below it.
+
+### 7.1 What is actually different at the output level
+
+The top-1 and KL measures are position-local. Free-running greedy text is not, and it does move. The
+within-boot greedy floor fell from 68.7% exact-equal on shipped to 52.2% on the arm boot, and the
+arm-versus-shipped pair agrees on 22.4%. On the G8 panel of 24 fixed prompts at temperature 0, four
+prompts return empty text on both trees, so of the 20 that produce output exactly **one** is
+identical, and the mean common prefix is 78 of 528 characters. `f3-armP2048/greedy-per-prompt-P.txt`
+lists every prompt with its first divergence.
+
+Read this as the cost of the arm, not as a gate failure. Nothing in the pre-registered floors broke:
+every battery family, needle, and acceptance read held. But a caller who depends on a temperature-0
+request replaying byte-identically will not get that from this arm, and the shipped reference is the
+proof it otherwise does.
+
+### 7.2 The two aborts that came before the run that counts
+
+1. **A sub-floor battery read that did not reproduce.** The first arm boot failed `braces_unicode`
+   at G3-deep, 26/27, and the pre-registered rule aborted fire 3 before the speed cells. The next two
+   boots read 27/27 on the same salt and flags. `--deep-tokens` rewrites only the `long_context`
+   filler, and `braces_unicode` prompts sit near 500 tokens, far under the 2048 floor where `apply()`
+   takes the bf16 branch. So the arm cannot move that family, and the failure was the box's greedy
+   truncation lottery. The harness now separates the two cases: a failing family that cannot reach
+   the floor is re-drawn once, and only a reproducing failure or one in `long_context` aborts
+   (`battery_confirm`, and three cellstub cases that prove the non-repro, the repro, and the
+   at-floor-abort paths).
+2. **A row-width bug inherited from night 1.** `emit_row`'s caller passed 20 fields into a 19-`%s`
+   format; `printf` recycled the format and produced 37 columns, so the night-1 width guard refused
+   **every** arm row and the second run's four deciding cells were measured and then dropped. The
+   series CSVs survived, which is the only reason the run was diagnosable instead of lost. Fixed to
+   20 specifiers, and the cellstub now asserts that a real `_cell` call lands at exactly the header
+   width, because a guard that refuses a row silently is as bad as a guard that never fired.
+
+### 7.3 The measurement rule that cost the most
+
+Two of the three deciding draws on the second run carried `maxrun=2`, `dcached=681,280` and a
+3.07 acceptance read on a single-stream C1 cell. That was this agent. Every assistant turn on this
+box is a chat request against the endpoint under test, so polling the campaign put a second tenant
+inside the cell it was measuring. OPS-AGENT rule 3 says a cell means a single tenant and it does not
+except the operator. The fix was to launch detached and then take no turn at all until the run
+finished, which is what the third run did: `maxrun=1`, `dcached=400`, `bootmark_same=yes`, and all
+four rows valid.
+
+## 8. The deciding cells, paired by salt against fire 2
+
+Two of the three C1 pairs are usable. The draw at 180910 voided on its own pre-registered rule
+(acceptance 4.13, below the 4.6 abort line, flagged and excluded), and that salt is also the control
+set's low draw (R6 read 4.76 against 4.97 and 4.98), so the two facts sit on the same prompt. It is
+reported as an open item rather than averaged away.
+
+| salt | arm / control | TTFT s | delta | in tok/s | delta |
+|---|---|---|---|---|---|
+| 180911 | R4 | 63.8 / 67.2 | **-5.060%** | 11,717 / 11,244 | **+4.207%** |
+| 180912 | R5 | 63.7 / 67.5 | **-5.630%** | 11,728 / 11,208 | **+4.640%** |
+| median | - | - | **-5.345%** (CI -5.630..-5.060) | - | **+4.423%** |
+| floor | sigma2 | - | 0.446% (cleared 12x) | - | 0.500% (cleared 8.8x) |
+
+Non-regression columns on the same pairs: C1 integrated cycle ms **+0.081%** against a 2.019% band,
+`tok/cycle` +1.02% against 5%. n7 at 167410, regression-only as night 1 ruled: TTFT 250.5 s against
+R1's 266.0 (-5.83%), in-rate 13,843 against 13,267 (+4.34%), which is the direction and size the C1
+leg predicts. Its cycle ms read +6.3%, inside the 10.0% C7 cloud, and carries no claim.
+
+The prediction was -4.7% TTFT and +3.7% in-rate. The box returned -5.3% and +4.4%. The recomputed
+model was right, and Boot B's historical -5.3% (results.md:2314) replicated to the tenth of a percent
+on a tree two months newer.
+
+## 9. Verdict 1: CONFIRMED-PREFILL-WIN
+
+Every pre-registered ship condition holds: paired median C1 TTFT improves 5.345%, which is above the
+2.8% bar and twelve times the 0.446% minimum claimable effect; in-rate moves +4.423% in the same
+direction, above its 0.500% floor; C1 cycle ms and tok/cycle are unchanged within their bands; G3,
+G3-deep, G4 and G5 are clean; the G7 excess is at the within-boot floor; accept_window reads 4.977
+and 4.989, both above 4.85 and above the 4.95 control median; G10 and G11 are green, with G11 proven
+the strong way by kernel census rather than the profiler-free weak form.
+
+Two things travel with that verdict and the owner decides on both. The third paired draw voided at
+4.13 acceptance, so n is 2 and that salt needs one clean repeat before a promotion. And temperature-0
+replay is not preserved (7.1), which is a behavioural change in exchange for 5% prefill.
+
+### 9.1 Ship package, for the owner
+
+> **Change.** Two environment variables. No code, no wheel, no config file.
+>
+> ```
+> VLLM_QWEN4EXP_DENSE_W8A8=1
+> VLLM_QWEN4EXP_DENSE_W8A8_MIN_M=2048
+> ```
+>
+> **What it buys.** Cold 1M prefill TTFT -5.3% (67.3 s to 63.7 s) and prompt throughput +4.4%,
+> measured paired by salt against six same-tree control boots. The C7 leg agrees: -5.8% TTFT,
+> +4.3% in-rate. Decode is untouched by construction: the branch needs `M >= 2048` and no captured
+> decode graph exceeds 40 rows.
+>
+> **What it costs.** KV pool 5,340,298 to 5,173,134 tokens, -3.13%, which is the int8 weight copy
+> living beside the bf16 one. Maximum resident context falls by about 167k tokens, still far above
+> one 1M request at the shipped concurrency.
+>
+> **Evidence it is live, not cosmetic.** A profiled 300k prefill ran 1,911 int8 CUTLASS GEMMs with
+> 1,911 activation quantizations inside the prefill slice.
+>
+> **Quality.** Battery, deep battery, 650k long-context, needles and the acceptance window all match
+> shipped. The logprob fingerprint moves no more than the shipped boot moves against itself.
+>
+> **Open before promotion.** One of three paired C1 draws voided at 4.13 acceptance on salt 180910;
+> repeat that draw. Temperature-0 requests do not replay byte-identically (1 of 20 prompts equal,
+> mean common prefix 78 of 528 characters); if any consumer depends on exact replay, that is the
+> blocker, not the speed.
+
+## 10. Artifacts, night 2
+
+On the box under `~/stacks/qwen38-fn/logs/0005B/`: `f3-armP2048/` (`paired-c1.tsv`,
+`sigma-arm.json`, `quality-floor-P.txt`, `divergence-P-vs-shipped.txt`, `greedy-per-prompt-P.txt`
+the two captures, the battery and needles logs), `f4-census/` (`census-inventory.json`,
+`census-run.log`), `boot-P1.txt`, `boot-S1.txt`, `pool-P1-*.csv`, and the superseded
+`f3-armP2048-run1-qualityabort/` and `f3-armP2048-run2-rowwidthbug/`. Committed beside this file so a
+log rotation cannot take them: `0005B-rows-night2.tsv`, `0005B-paired-c1.tsv`, `0005B-sigma-arm.json`,
+`0005B-greedy-per-prompt-P.txt`.
+Code: `0005B-session-B.sh` (fire 3, fire 4, `claim_sites_eq`, `battery_confirm`, census gate mode,
+20 cellstub assertions) and `0005B-night2-analyze.py` (paired deltas, bootstrap CI, verdict).
+
+Production after night 2: head `bb199515da2cded0ca8ea3fbe8b90fc1bc2aba5f`, tree `c76a5004b9`, unit
+active, health 200, no drop-in directory, `last_good` on shipped, `zero_token_steps` metric absent as
+it must be on shipped, pool 5,340,298, running 0 waiting 0.

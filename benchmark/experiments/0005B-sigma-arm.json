@@ -1,0 +1,28 @@
+{
+  "source": "0005B fire 3 arm P2048, integrated estimator",
+  "rows": "/home/vllm/stacks/qwen38-fn/logs/0005B/rows.tsv",
+  "labels": "^P1$",
+  "column_map": "33=interval route over the 5 s pool series, 36=bench route over the 0.5 s series, 29=legacy best-window cycleC",
+  "metrics": {
+    "n7.cycle_int_ms": {"n": 1, "values": [45.19], "median": 45.1900, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.cycle_int_ms_bench": {"n": 1, "values": [44.961], "median": 44.9610, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.cycle_ms_legacy_cycleC": {"n": 1, "values": [44.26], "median": 44.2600, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.ttft": {"n": 1, "values": [250.5], "median": 250.5000, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.wall": {"n": 1, "values": [333.8], "median": 333.8000, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.in": {"n": 1, "values": [13843], "median": 13843.0000, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.accwin": {"n": 1, "values": [4.93], "median": 4.9300, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.acc": {"n": 1, "values": [4.9], "median": 4.9000, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.tok_per_cycle": {"n": 1, "values": [34.5], "median": 34.5000, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "n7.noop_share": {"n": 1, "values": [0.502], "median": 0.5020, "ci95": [null, null], "ci_half_width_pct": null, "min_claimable_effect_pct": null, "spread_pct": 0.0000},
+    "c1.cycle_int_ms": {"n": 2, "values": [24.8,24.8], "median": 24.8000, "ci95": [24.8000, 24.8000], "ci_half_width_pct": 0.000, "min_claimable_effect_pct": 0.000, "spread_pct": 0.0000},
+    "c1.cycle_int_ms_bench": {"n": 2, "values": [24.678,24.671], "median": 24.6745, "ci95": [24.6710, 24.6780], "ci_half_width_pct": 0.014, "min_claimable_effect_pct": 0.028, "spread_pct": 0.0284},
+    "c1.cycle_ms_legacy_cycleC": {"n": 2, "values": [24.75,24.75], "median": 24.7500, "ci95": [24.7500, 24.7500], "ci_half_width_pct": 0.000, "min_claimable_effect_pct": 0.000, "spread_pct": 0.0000},
+    "c1.ttft": {"n": 2, "values": [63.8,63.7], "median": 63.7500, "ci95": [63.7000, 63.8000], "ci_half_width_pct": 0.078, "min_claimable_effect_pct": 0.157, "spread_pct": 0.1569},
+    "c1.wall": {"n": 2, "values": [84.1,84], "median": 84.0500, "ci95": [84.0000, 84.1000], "ci_half_width_pct": 0.059, "min_claimable_effect_pct": 0.119, "spread_pct": 0.1190},
+    "c1.in": {"n": 2, "values": [11717,11728], "median": 11722.5000, "ci95": [11717.0000, 11728.0000], "ci_half_width_pct": 0.047, "min_claimable_effect_pct": 0.094, "spread_pct": 0.0938},
+    "c1.accwin": {"n": 2, "values": [4.97,4.98], "median": 4.9750, "ci95": [4.9700, 4.9800], "ci_half_width_pct": 0.101, "min_claimable_effect_pct": 0.201, "spread_pct": 0.2010},
+    "c1.acc": {"n": 2, "values": [4.97,4.97], "median": 4.9700, "ci95": [4.9700, 4.9700], "ci_half_width_pct": 0.000, "min_claimable_effect_pct": 0.000, "spread_pct": 0.0000},
+    "c1.tok_per_cycle": {"n": 2, "values": [5,5], "median": 5.0000, "ci95": [5.0000, 5.0000], "ci_half_width_pct": 0.000, "min_claimable_effect_pct": 0.000, "spread_pct": 0.0000},
+    "c1.noop_share": {"n": 2, "values": [0.75,0.75], "median": 0.7500, "ci95": [0.7500, 0.7500], "ci_half_width_pct": 0.000, "min_claimable_effect_pct": 0.000, "spread_pct": 0.0000}
+  }
+}

@@ -1,0 +1,27 @@
+prompt equal  prefix_ch len_ctl first divergence
+0     no     12        783     ctl:did not do\n\nI did no | arm:could not do\n\n- **NN INT8 on tensor cores.**
+1     no     32        191     ctl:Read>\n<parameter=fil | arm:Bash>\n<parameter=command>\nsed -n '195,245p' 
+2     no     210       842     ctl:package is literally | arm:script is literally a loop over `/proc/cgrou
+3     yes    0         0       -
+4     no     65        395     ctl:; echo "=== regions  | arm:/original && ifdtool -d backup.bin 2>/dev/nu
+5     yes    0         0       -
+6     no     98        720     ctl:valid to\n    2026-1 | arm:(SAN\n    `*.chx-labs.org`, `chx-labs.org`) 
+7     yes    0         0       -
+8     no     46        860     ctl:I'll just do webfetc | arm:So I'll do webfetch calls directly, batched.
+9     yes    228       228     -
+10    no     49        800     ctl:test points (0xE046  | arm:checkpoints (0xE046 right after MemDataInit,
+11    yes    0         0       -
+12    no     109       888     ctl:pavel/projects/maki- | arm:noah/.config/nvim/after/query/instructions.s
+13    no     32        147     ctl:Read>\n<parameter=fil | arm:Skill>\n<parameter=skill>\nsimple-english\n</pa
+14    no     92        298     ctl:s|unix" /workspace/s | arm:|unix|epoch" /workspace/maki/docs/lua-api.md
+15    no     10        336     ctl:<tool_call>\n<functio | arm:Let me review the key PR1 hunks for quality 
+16    no     19        973     ctl:-- Prefer the sessio | arm:local created_at = session_created_at(sid)\n
+17    no     164       950     ctl:Shows the diff stat\n | arm:Then shows the diff stat\n3. Then commits wit
+18    no     67        336     ctl:mp/maki-target log - | arm:estbed show -s --format=%B 0144153 | head -8
+19    no     136       970     ctl:session_identity` ga | arm:prompt_cache_key` — where to apply? Only fro
+20    no     212       469     ctl:second check to perf | arm:purpose of the third check?  \n**Answer:** To
+21    no     25        635     ctl:cumulative token cou | arm:token counters to `u64`. Let me check the re
+22    no     14        872     ctl:size = 0;\n    end =  | arm:/* libmicrohttpd hands chunked bodies over w
+23    no     259       984     ctl:/dev/nexus + CreateH | arm:`/dev/nexus` + `AuthenticatedJoin` + map cho
+
+5/24 exact-equal (20.8%), mean common prefix 78 of mean len 528

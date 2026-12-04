@@ -253,7 +253,7 @@ GDN state update 36 x 2 x 48 x 128 x 128 = 0.06 GFLOP per token.
 | 4,096 | 13.20 | 24,510 tok/s | 27,617 | |
 | 262,144 | 14.06 | 23,013 | 25,928 | |
 | 660,000 | 15.39 | 21,033 | 23,701 | n7 in-rate 14,910 = 71% |
-| 988,461 | 16.48 | **19,638** | 22,126 | cold 13,725 = **70%** |
+| 988,461 | 16.48 | **19,638** | 22,126 | cold 13,725 = **70%**; with the int8 dense lane 14,329 = **73%** (0005B) |
 
 The 50%-of-peak rule is the skill's, and on this box it is generous in one direction and mean in
 another: it is generous because the 200 W cap has already taken 11% of the peak, and it is mean
@@ -334,7 +334,9 @@ Capacity in residents: 5.34 at 1M measured, 7.30 if the pool were pure KV, and 1
 | c1 decode, window average | 201 tok/s | 302 | 67% | 261 | 77% |
 | c1 decode without speculation | (72 to 106 tok/s predicted, not measured) | 106 | | | |
 | n7 decode aggregate at 660k | 913 tok/s | 625 serial / 2,496 four-card | 146% / **37%** | see section 4 | open |
-| cold prefill in-rate at 988k | 13,725 tok/s | 19,638 | **70%** | | |
+| cold prefill in-rate at 988k, shipped | 13,725 tok/s | 19,638 | **70%** | | |
+| cold prefill in-rate at 988k, int8 dense lane | 14,329 tok/s | 19,638 | **73%** | paired +4.423% (0005B) | opt-in, 2 env vars |
+| cold TTFT at 988k, int8 dense lane | 63.7 s | 50.3 s floor | 79% of floor | paired -5.345% (0005B) | pool -3.13% |
 | n7 in-rate at 660k | 14,910 tok/s | 21,033 | 71% | | |
 | cold TTFT at 988k | 66.9 s | 50.3 s floor | 75% of floor | | |
 | n7 TTFT mean | 261.6 s | 219.6 s floor | 84% of floor | | |
@@ -389,8 +391,20 @@ Skill lever "profile by stage first" is done and it says the answer is not GEMM 
 a profiled prefill is `nccl_SendRecv` wait, 24.3% is the MoE experts (measured at 1212 GB/s, at
 their ceiling), 14.4% is dense bf16 GEMM, 13.6% QSA, 4.3% GDN. So the two live options are the
 int8 dense lane (same lever as gap 1, patch 8 measured cold 1M TTFT 90.4 to 85.4 s and +6% in_tps
-at M>=512, off today on quality grounds) and removing pipeline wait. Chunk size is already banked
-and was the single largest prefill lever the lane has found: 9728 versus the auto default is
+at M>=512, off today on quality grounds) and removing pipeline wait.
+
+**Update 2026-12-04 (0005B night 2): the int8 dense lane is now measured, and it is real.** At the
+`M >= 2048` floor it takes cold C1 TTFT from 67.3 s to 63.7 s, a paired -5.345% against a 0.446%
+claim floor, and in-rate +4.423%, with the decode cycle unchanged. The ceiling column is a property
+of the bf16 tensor cores and does not move; what moves is the achieved share of it, 13,725 to 14,329
+tok/s, which is 70% to 73%. Read against the term it targets, the arm captured about 4.4 of the
+roughly 7.8 points the dense lane ideally allows (14.4% of prefill time at half the cost), so the
+dense option in gap 3 is now measured and partly banked rather than open. What is left in gap 3 is
+the part int8 cannot touch: the 35.6% pipeline wait and the 24.3% expert read. It also prices the
+trade: pool -3.13% and no byte-identical temperature-0 replay. See
+`experiments/0005B-int8-prefill-FINDINGS.md` sections 6 to 9.
+
+Chunk size is already banked and was the single largest prefill lever the lane has found: 9728 versus the auto default is
 13,611 against 10,281 tok/s in the same boot (results.md:5830). Grouped-MoE M-block reuse
 (-5% padding cliffs, +7% prefill on another box) is untried here and is the cheapest remaining
 pure-config idea.

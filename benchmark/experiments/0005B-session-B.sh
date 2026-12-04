@@ -123,6 +123,29 @@ MIN_SERIES_ROWS_N7=40
 MIN_SERIES_ROWS_C1=12
 FIRE1_SOFT_CAP=2400
 
+# Night 2 (fires 3 and 4). The arm boot re-draws the fire-2 control salts on
+# purpose: the deciding C1 cells are paired by salt against R6, R4, R5, which is
+# the SPEC 8.1 design, so the OPS-AGENT fresh-salt rule is waived for the paired
+# timing cells and enforced for the census and the quality keys. The claim-site
+# multiset below is SPEC 5.2's certified 147; a moved count means the arm is not
+# the arm and the whole fire aborts before any draw is spent.
+BOOT_PLAN+=("P1=c1:180910" "S1=census:205001")
+ARM_CLAIM_COUNTS="3/14 33/128 36/138 36/138 39/151"
+TAU_FLOOR=4.85
+TAU_STOP=4.6
+TAU_CONTROL=4.95
+FIRE3_SOFT_CAP=3600
+CENSUS_CTX=300000
+CENSUS_SALT=205001
+ACCWIN_SALT_A=205100
+ACCWIN_SALT_B=205101
+PAIRED_C1_SALTS="180910 180911 180912"
+PAIRED_N7_SALT=167410
+RPC_TIMEOUT_CENSUS=600000
+SHIP_EFFECT_PCT=2.8
+INT8_GEMM_RE='cutlass.*signed char|cutlass_scaled_mm|scaled_mm.*s8'
+INT8_QUANT_RE='dynamic_scaled_int8_quant_kernel|scaled_int8_quant'
+
 case ${1:-} in
   --cellstub | --step0 | --reindex) ;;
   *) mkdir -p "$OUT" ;;
@@ -430,6 +453,9 @@ boot_check() {
     echo "traceback_lines=$(printf '%s\n' "$slice" | grep -c 'Traceback')"
     echo "claim_line_lines=$(printf '%s\n' "$slice" | grep -c 'scored as W8A8 int8 via CUTLASS from batch M=')"
     echo "claim_line=$(printf '%s\n' "$slice" | grep -m1 -oE 'Dense bf16 linears scored as W8A8 int8 via CUTLASS from batch M=[0-9]+: [0-9]+ of [0-9]+')"
+    echo "claim_sites=$(printf '%s\n' "$slice" \
+      | grep -oE 'from batch M=[0-9]+: [0-9]+ of [0-9]+' \
+      | sed -E 's/.*: ([0-9]+) of ([0-9]+)/\1\/\2/' | sort -t/ -k1,1n | tr '\n' ' ')"
     echo "t2_wiring_lines=$(printf '%s\n' "$slice" | grep -c 'tier T2')"
     echo "speculative_config=$(printf '%s\n' "$slice" | grep -m1 -oE "speculative_config[^)]{0,60}")"
     echo "capture_grid_max=$(grid_max "$slice")"
@@ -459,7 +485,11 @@ gate() {
   if (( ${foreign:-0} != 0 )); then
     st GATE-FAIL 1 "$f: a foreign experiment env is set (align/probe/draft/lmhead)"; return 1
   fi
-  if (( ${pn:-0} != 0 )); then
+  if [[ $mode == *census* ]]; then
+    if (( ${pn:-0} == 0 )); then
+      st GATE-FAIL 1 "$f: a census boot must carry the /start_profile route (PROF=1); the profiler did not arm"; return 1
+    fi
+  elif (( ${pn:-0} != 0 )); then
     st GATE-FAIL 1 "$f: profiler route armed; SPEC 4.0b forbids a CUPTI window on a timing boot"; return 1
   fi
   if (( ${errs:-0} != 0 || ${tb:-0} != 0 )); then
@@ -485,6 +515,13 @@ gate() {
     if [[ ${claim_m:-none} != "$MIN_M_ARM" ]]; then
       st GATE-FAIL 1 "$f: the claim line reads M=${claim_m:-none}, wants the $MIN_M_ARM floor (SPEC 1: a min_m=1 boot is the rejected 0005 arm)"; return 1
     fi
+    local sites want_sites
+    sites=$(grep -m1 -oE 'claim_sites=.*' "$f" | sed 's/^claim_sites=//; s/ *$//')
+    want_sites="$ARM_CLAIM_COUNTS"
+    if [[ -n $sites && $sites != "$want_sites" ]]; then
+      st GATE-FAIL 1 "$f: the claim sites read [$sites], SPEC 5.2 certifies [$want_sites]: a moved count means the arm is not the arm"; return 1
+    fi
+    st CLAIM-SITES 0 "sites=[${sites:-none}] want=[$want_sites] match=$([[ -n $sites && $sites == "$want_sites" ]] && echo exact || echo absent)"
   fi
   if (( ${t2w:-0} != 0 )); then
     st GATE-FAIL 1 "$f: a tier T2 line is present; the wrong bundle was deployed (SPEC 1)"; return 1
@@ -756,7 +793,7 @@ _cell() {
   after_cell_series "$label" "$shape" "$nsamp" "$salt" \
     || st CELL-SERIES-$label-$salt 1 "the series guard failed; this draw cannot be re-integrated"
   emit_row "$label" "$salt" "$mode" "$shape" "$clog" \
-    "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+    "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
         "$dzero" "$diters" "$cps" "$share" "$real" "$cycle" "$maxrun" "$bmsame" \
         "${cms:-absent}" "$(plat_val tok_per_cycle "$plat")" "$(plat_val gen "$plat")" \
         "$(grep -m1 -oE 'pool_tokens=[0-9,]+' "$OUT/boot-$label.txt" 2>/dev/null | cut -d= -f2)" \
@@ -794,16 +831,44 @@ battery() {
 # an instrument miss (the timeout exit) and a quality result. The battery exits 1
 # only below --min-valid, so rc 1 is a family failing on the shipped tree itself,
 # which is the headline case of SPEC 8, not a miss. It moves the caller's rc and
-# qual through dynamic scope.
+# qual through dynamic scope. SOFT_CAP is set per fire: the reference fire spends
+# its batteries first, the arm fire spends gates and a boot before them.
 battery_step() {
   local label=$1; shift
-  if fire_over "$FIRE1_SOFT_CAP" "battery-$label"; then rc=1; return 0; fi
+  if fire_over "${SOFT_CAP:-$FIRE1_SOFT_CAP}" "battery-$label"; then rc=1; return 0; fi
   battery "$label" "$@"
-  case $? in
+  local brc=$?
+  if (( brc == 1 )) && battery_confirm "$label" "$@"; then
+    brc=0
+  fi
+  case $brc in
     0) ;;
     1) qual=1; st QUALITY-FAIL-$label 1 "the shipped battery exited below min-valid 100" ;;
     *) rc=1; st BATTERY-MISS-$label 1 "the battery did not complete; the floor for $label is not recorded" ;;
   esac
+}
+
+# sicko:keep apply() takes the int8 branch only at x.shape[0] >= MIN_M and falls through to the bf16 GEMM below it (dense_w8a8.py), and --deep-tokens rewrites only the long_context filler, so every other family is unreachable by the arm.
+BATTERY_FLOOR_FAMILIES="long_context"
+battery_confirm() {
+  local label=$1; shift
+  local log=$OUT/battery-$label.log f fams rc2 ok tot
+  fams=$(grep -E '^ +[a-z_]+ +[0-9]+/[0-9]+' "$log" | awk '{split($2,a,"/"); if (a[1] != a[2]) print $1}')
+  [[ -z ${fams// } ]] && { st BATTERY-CONFIRM-$label 1 "rc=1 with no failing family line parsed; the abort stands"; return 1; }
+  for f in $fams; do
+    [[ " $BATTERY_FLOOR_FAMILIES " == *" $f "* ]] && { st BATTERY-ATFLOOR-$label 1 "family=$f reaches the $MIN_M_ARM-token floor: the failure is arm-attributable, the abort stands"; return 1; }
+  done
+  st BATTERY-SUBFLOOR-$label 0 "failing families[$fams] stay under the $MIN_M_ARM-token floor where apply() takes the bf16 branch: re-drawing once to test reproduction"
+  battery "$label" "$@"
+  rc2=$?
+  ok=$(grep -m1 -oE 'valid tool-call rate: [0-9]+/[0-9]+' "$log" | grep -oE '[0-9]+/[0-9]+' | cut -d/ -f1)
+  tot=$(grep -m1 -oE 'valid tool-call rate: [0-9]+/[0-9]+' "$log" | grep -oE '[0-9]+/[0-9]+' | cut -d/ -f2)
+  if (( rc2 == 0 )); then
+    st BATTERY-NONREPRO-$label 0 "$label passed the re-draw (${ok:-?}/${tot:-?}): the first read was the truncation lottery, not an arm quality result"
+    return 0
+  fi
+  st BATTERY-REPRO-$label 1 "$label failed twice (re-draw ${ok:-?}/${tot:-?}): a reproducing failure is a quality result whatever the depth"
+  return 1
 }
 
 g_flag() {
@@ -1183,7 +1248,7 @@ fire_over() {
   local cap=$1 name=$2 took
   took=$(elapsed)
   (( took > cap )) || return 1
-  st BUDGET-SKIP-$name 1 "fire 1 is at ${took}s past the ${cap}s soft cap; $name is not run"
+  st BUDGET-SKIP-$name 1 "the fire is at ${took}s past the ${cap}s soft cap; $name is not run"
   return 0
 }
 
@@ -1252,6 +1317,7 @@ fire2() {
     label=${e%%=*}
     want "$label" || continue
     shape=${e#*=}; shape=${shape%%:*}
+    [[ $shape == census ]] && continue
     salt=${e##*:}
     if [[ $shape == n7 ]]; then fills=$N7_FILLS; conc=$N7_CONC; else fills=$C1_FILLS; conc=$C1_CONC; fi
     # One cold boot per draw: a second draw on the same boot reads the prefix
@@ -1281,6 +1347,221 @@ fire2() {
   write_sigma "$ROWS" "$OUT/sigma2.json" '^R[1-6]$' "0005B fire 2 re-anchor-v2, integrated estimator"
   verdict "$OUT/sigma2.json" || st NIGHT2 1 "NO-GO on the instrument: the re-anchor cloud cannot clear a 3-5% arm-P effect"
   return $rc
+}
+
+# sicko:keep SPEC 5.2 certifies the 147 (draft is the 3-of-14 site); a moved count means the arm is not the arm (SPEC 4.3).
+claim_sites_eq() {
+  local f=$1 sites want="$ARM_CLAIM_COUNTS" n
+  sites=$(grep -m1 -oE 'claim_sites=.*' "$f" | sed 's/^claim_sites=//; s/ *$//')
+  n=$(grep -m1 -oE 'claim_line_lines=[0-9]+' "$f" | cut -d= -f2)
+  if [[ ${n:-0} != 5 ]]; then
+    st G1-SITES 1 "claim_lines=$n want=5 sites=[$sites]"; return 1
+  fi
+  if [[ -n $sites && $sites != "$want" ]]; then
+    st G1-SITES 1 "sites=[$sites] want=[$want]: a moved count means the arm is not the arm (SPEC 4.3)"; return 1
+  fi
+  st G1-SITES 0 "sites=[$sites] five enable sites at the certified 147 (grep saw $n)"
+  return 0
+}
+
+fire3() {
+  local rc=0 qual=0 qual_abort=0 f3dir art salt t
+  SOFT_CAP=$FIRE3_SOFT_CAP
+  f3dir=$OUT/f3-armP2048; mkdir -p "$f3dir"
+  st PHASE 0 "fire 3 (arm P2048): counter tip $CT_SHA plus the two-line drop-in, one boot, gates then quality then the deciding cells"
+
+  dropin_write || { st FIRE3-ABORT 1 "the drop-in could not be written; nothing boots"; return 1; }
+
+  st BOOT-START-P1 0 "sha=$CT_SHA tree=$CT_TREE mode=arm-p2048 drop-in=arm+min_m(2048)"
+  DEPLOYING=1
+  if ! deploy "$CT_SHA" "$CT_TREE" P1 arm-p2048; then
+    DEPLOYING=0
+    st FIRE3-ABORT 1 "the arm-P boot did not come up clean or failed its identity gate; see $OUT/deploy-P1.log and boot-P1.txt"
+    dropin_remove
+    return 1
+  fi
+  DEPLOYING=0
+
+  claim_sites_eq "$OUT/boot-P1.txt" || { st FIRE3-ABORT 1 "G1 claim-site check failed on the arm boot"; rc=1; dropin_remove; return 1; }
+  g10 "$OUT/boot-P1.txt" || { st FIRE3-ABORT 1 "G10 failed on the arm boot; a captured graph could bake the branch"; rc=1; dropin_remove; return 1; }
+  grep -q 'max_num_batched_tokens=9728' "$OUT/boot-P1.txt" || { st FIRE3-ABORT 1 "banner 9728 missing on the arm boot"; rc=1; dropin_remove; return 1; }
+  art=$(grep -m1 'group_sizes=' "$OUT/boot-P1.txt")
+  st G1-GATE-OK 0 "arm boot clean: $(grep -m1 -oE 'quant_env_state=.*' "$OUT/boot-P1.txt") | $art | pool=$(grep -m1 -oE 'pool_tokens=[0-9,]+' "$OUT/boot-P1.txt")"
+  idle_gate pre-P1 || { st FIRE3-ABORT 1 "endpoint not idle on the arm boot: another tenant"; rc=1; dropin_remove; return 1; }
+  salt_audit fire3-fresh "$ACCWIN_SALT_A:1" "$ACCWIN_SALT_B:1" \
+    || { st FIRE3-ABORT 1 "an accept_window salt intersects a salt the box spent in the last 24 h"; rc=1; dropin_remove; return 1; }
+
+  battery_step G3arm "$REF_BATTERY_SALT" 3
+  battery_step G3deeparm "$REF_BATTERY_SALT" 3 --deep-tokens "$REF_DEPTH_TOKENS"
+  battery_step G4arm "$REF_BATTERY_SALT" 1 --only long_context --deep-tokens "$REF_DEEP_TOKENS"
+  g_flag G3 all-nine "families_run=9 prompts_below_2048_rows=8 of 9; a 27/27 on the arm boot clears eight families WITHOUT entering the int8 branch (SPEC 6.2)"
+  g_flag G3deep long_context "the 4k panel covers 1 of 9 families; non-vacuous arm-floor coverage is long_context at 4k and 650k, the three --depths prompts, the 20k needles, and the C1 cells"
+  if (( qual == 1 )); then qual_abort=1; fi
+
+  if ! fire_over "$FIRE3_SOFT_CAP" F3-G5-needles; then
+    needles A1 || { rc=1; grep -q 'bad=0' <(tail -1 "$STATUS") || { st QUALITY-FAIL-needles 1 "needles not ok=9 on the arm boot"; qual_abort=1; }; }
+  fi
+
+  local refdir
+  refdir=$(ls -1d "$OUT"/reference-shipped-* 2>/dev/null | tail -1)
+  if ! fire_over "$FIRE3_SOFT_CAP" F3-G7-greedy; then
+    capture G7aP "$f3dir/capture-P-a.jsonl" --k 8 --windows 256 --tail-prompts 64 --tail-tokens 64 \
+      --lp-stride 4 --depths "$REF_CAPTURE_DEPTHS" --depth-tokens "$REF_GREEDY_TOKENS" || rc=1
+    capture G7bP "$f3dir/capture-P-b.jsonl" --k 8 --windows 256 --tail-prompts 64 --tail-tokens 64 \
+      --lp-stride 4 --depths "$REF_CAPTURE_DEPTHS" --depth-tokens "$REF_GREEDY_TOKENS" || rc=1
+    timeout -k 30 300 "$PY" "$QDIFF" "$f3dir/capture-P-a.jsonl" "$f3dir/capture-P-b.jsonl" \
+      --label-a P-a --label-b P-b > "$f3dir/quality-floor-P.txt" 2>&1
+    st G7FLOOR-P $? "arm within-boot floor file=$f3dir/quality-floor-P.txt $(grep -iE 'top-1 flips|union KL' "$f3dir/quality-floor-P.txt" | tr '\n' ';' | cut -c1-200)"
+    if [[ -s ${refdir:-/none}/capture-Q1-a.jsonl ]]; then
+      timeout -k 30 300 "$PY" "$QDIFF" "$refdir/capture-Q1-a.jsonl" "$f3dir/capture-P-a.jsonl" \
+        --label-a shipped-Q1 --label-b arm-P > "$f3dir/divergence-P-vs-shipped.txt" 2>&1
+      st G7-DIVERG-P $? "arm-vs-shipped divergence (LOSSY-BUT-GATED evidence, reads go on top of the shipped floors) file=$f3dir/divergence-P-vs-shipped.txt $(grep -iE 'top-1 flips|union KL|greedy tails' "$f3dir/divergence-P-vs-shipped.txt" | tr '\n' ';' | cut -c1-220)"
+      st G7-REFERENCE 0 "shipped reference floors: 6.522% flips, KL mean 0.07124 (from $refdir/quality-floor-Q1.txt)"
+    else
+      st G7-DIVERG-P 1 "no shipped reference capture at $refdir; arm-vs-shipped divergence unread, fire 1 is the prerequisite"
+    fi
+  fi
+  if ! fire_over "$FIRE3_SOFT_CAP" F3-G8-greedy; then
+    greedy_panel G8P || rc=1
+    local g8ref=${refdir:-$OUT}/greedy-G8.jsonl
+    [[ -s $g8ref ]] || g8ref=$OUT/greedy-G8.jsonl
+    if [[ -s $g8ref ]]; then
+      timeout -k 30 300 "$PY" "$QDIFF" "$g8ref" "$OUT/greedy-G8P.jsonl" \
+        --label-a shipped-G8 --label-b arm-G8 > "$f3dir/greedy-divergence-P.txt" 2>&1
+      st G8-DIVERG-P $? "arm greedy vs shipped: $(grep -iE 'greedy tails|common prefix' "$f3dir/greedy-divergence-P.txt" | tr '\n' ';' | cut -c1-200)"
+    fi
+  fi
+
+  # sicko:keep accept_window parks a ~1M prompt in the prefix cache, so it never runs at a salt a later speed cell draws (SPEC 5.1).
+  accept_window AW1 "$ACCWIN_SALT_A" || { st ACCWIN-AW1-MISS 1 "accept_window run 1 did not complete"; rc=1; }
+  accept_window AW2 "$ACCWIN_SALT_B" || { st ACCWIN-AW2-MISS 1 "accept_window run 2 did not complete"; rc=1; }
+  local aw1 aw2
+  aw1=$(grep -m1 '^MEAN' "$OUT/accwin-AW1.log" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+  aw2=$(grep -m1 '^MEAN' "$OUT/accwin-AW2.log" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+  st TAU-F3 0 "arm accept_window run1=${aw1:-absent} run2=${aw2:-absent} floor=$TAU_FLOOR stop=$TAU_STOP control=$TAU_CONTROL (a 4.6-4.85 band is a memo, not a ship)"
+  for t in "$aw1" "$aw2"; do
+    [[ -n $t ]] && awk -v x="$t" -v s="$TAU_STOP" 'BEGIN { exit !(x < s) }' && { st TAU-STOP 1 "an arm accept_window mean of $t is under the $TAU_STOP hard stop"; qual_abort=1; }
+  done
+
+  if (( qual_abort == 1 )); then
+    st FIRE3-QUALITY-ABORT 1 "a quality floor broke on the arm boot; the deciding cells are not spent. Fire 4 still runs the census on this tree."
+    cp -f "$OUT"/battery-G3arm.log "$OUT"/battery-G3deeparm.log "$OUT"/battery-G4arm.log \
+         "$OUT"/needles-A1.log "$OUT"/boot-P1.txt "$f3dir/" 2>/dev/null
+    dropin_remove
+    return 2
+  fi
+
+  st BOOT-CHECK-P1-AGAIN 0 "arm boot still up: $(bootmark)"
+  # sicko:keep SPEC 8.1 pairs the arm C1 reads by salt against R6/R4/R5, so these three
+  # salts are re-drawn on purpose; the fresh-salt rule (OPS-AGENT 3) still guards the
+  # census and accept_window salts, which are audited and are not paired columns.
+  st SALT-PAIR 0 "re-drawing the paired control salts[$PAIRED_C1_SALTS] on the arm boot by design; n7 $PAIRED_N7_SALT pairs against R1 and is regression-only"
+  for salt in $PAIRED_C1_SALTS; do
+    idle_gate pre-$salt || { st CELL-SKIP-$salt 1 "endpoint not idle before the paired C1 draw"; rc=1; continue; }
+    _cell P1 "$salt" arm-p2048 c1 "$C1_FILLS" "$C1_CONC" "$DEC" 1 || rc=1
+  done
+  idle_gate pre-n7P || st GATE-WARN 1 "not idle before the arm n7 draw"
+  _cell P1 "$PAIRED_N7_SALT" arm-p2048 n7 "$N7_FILLS" "$N7_CONC" "$DEC" 1 || rc=1
+
+  local pairs="180910:R6 180911:R4 180912:R5" pair arm ctl ttft_a ttft_c in_a in_c delta in_delta
+  {
+    printf 'salt\tarm_ctl\tttft_arm\tttft_ctl\tttft_delta_pct\tin_arm\tin_ctl\tin_delta_pct\n'
+    for pair in $pairs; do
+      arm=${pair%%:*}; ctl=${pair##*:}
+      ttft_a=$(awk -F'\t' -v a="$arm" 'NR>1 && $4=="c1" && $3=="arm-p2048" && $2==a && $37=="ok" {print $8+0}' "$ROWS" | tail -1)
+      ttft_c=$(awk -F'\t' -v c="$ctl" 'NR>1 && $4=="c1" && $1==c && $37=="ok" {print $8+0}' "$ROWS" | tail -1)
+      in_a=$(awk -F'\t' -v a="$arm" 'NR>1 && $4=="c1" && $3=="arm-p2048" && $2==a && $37=="ok" {gsub(",","",$11);print $11+0}' "$ROWS" | tail -1)
+      in_c=$(awk -F'\t' -v c="$ctl" 'NR>1 && $4=="c1" && $1==c && $37=="ok" {gsub(",","",$11);print $11+0}' "$ROWS" | tail -1)
+      delta=$(awk -v a="${ttft_a:-0}" -v c="${ttft_c:-0}" 'BEGIN{if(c>0&&a>0)printf "%+.3f",(a-c)*100/c; else print "na"}')
+      in_delta=$(awk -v a="${in_a:-0}" -v c="${in_c:-0}" 'BEGIN{if(c>0&&a>0)printf "%+.3f",(a-c)*100/c; else print "na"}')
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$arm" "$ctl" "${ttft_a:-na}" "${ttft_c:-na}" "$delta" "${in_a:-na}" "${in_c:-na}" "$in_delta"
+    done
+  } | tee "$f3dir/paired-c1.tsv"
+  st PAIRED-C1 0 "wrote $f3dir/paired-c1.tsv: $(tail -n +2 "$f3dir/paired-c1.tsv" | tr '\n' ' ' | cut -c1-320)"
+  write_sigma "$ROWS" "$f3dir/sigma-arm.json" '^P1$' "0005B fire 3 arm P2048, integrated estimator"
+  st F3-TAU-READS 0 "arm accept_window=[${aw1:-?},${aw2:-?}] (cell accwin reads land in rows.tsv col 18 for the four-read median)"
+
+  cp -f "$OUT"/battery-G3arm.log "$OUT"/battery-G3deeparm.log "$OUT"/battery-G4arm.log \
+       "$OUT"/needles-A1.log "$OUT"/boot-P1.txt "$OUT"/accwin-AW1.log "$OUT"/accwin-AW2.log "$f3dir/" 2>/dev/null
+  dropin_remove
+  st FIRE3-DONE $rc "artifacts=$f3dir quality_abort=none speed_cells=spent el=$(elapsed)s"
+  return $rc
+}
+
+fire4() {
+  local rc=0 f4dir trace_dir started inv gemm_n gemm_us quant_n verdict
+  f4dir=$OUT/f4-census; mkdir -p "$f4dir"
+  st PHASE 0 "fire 4 (G11 census): arm tree, one cold ${CENSUS_CTX} prefill under a torch profiler window, no timing claim"
+
+  if ! salt_audit fire4 "$CENSUS_SALT:1"; then
+    st FIRE4-ABORT 1 "the census salt intersects a salt the box spent in the last 24 h"; return 1
+  fi
+
+
+  mkdir -p "$DROPIN" || { st FIRE4-ABORT 1 "could not create the drop-in dir"; return 1; }
+  # sicko:keep PROF=1 arms the worker torch profiler in serve-4x-1m.sh; VLLM_RPC_TIMEOUT must be raised or the four-rank trace flush crashes EngineCore (results.md 1252-1264).
+  cat > "$DROPIN/0005b-census.conf" <<CONF
+[Service]
+Environment=VLLM_QWEN4EXP_DENSE_W8A8=1
+Environment=VLLM_QWEN4EXP_DENSE_W8A8_MIN_M=$MIN_M_ARM
+Environment=PROF=1
+Environment=VLLM_RPC_TIMEOUT=$RPC_TIMEOUT_CENSUS
+CONF
+  systemctl --user daemon-reload
+  st DROPIN-WRITE-CENSUS $? "profiler armed plus RPC timeout ${RPC_TIMEOUT_CENSUS}ms; file=$DROPIN/0005b-census.conf"
+
+  st BOOT-START-S1 0 "sha=$CT_SHA tree=$CT_TREE mode=arm-p2048-census drop-in=arm+min_m+PROF+rpc_timeout"
+  DEPLOYING=1
+  if ! deploy "$CT_SHA" "$CT_TREE" S1 arm-p2048-census; then
+    DEPLOYING=0
+    st FIRE4-ABORT 1 "the census boot did not come up clean or failed its gate; see $OUT/deploy-S1.log"
+    dropin_remove
+    return 1
+  fi
+  DEPLOYING=0
+
+  claim_sites_eq "$OUT/boot-S1.txt" || { st FIRE4-ABORT 1 "G1 claim-site check failed on the census boot"; dropin_remove; return 1; }
+  g10 "$OUT/boot-S1.txt" || { st FIRE4-WARN 1 "G10 failed on the census boot; not fatal for a no-timing liveness read"; }
+  trace_dir=$(grep -aoE 'torch_profiler_dir": "[^"]+"' "$SLOG" | tail -1 | sed -E 's/.*: "//; s/"$//')
+  [[ -z $trace_dir ]] && trace_dir=$V/patchset/logs/prof
+  st CENSUS-TRACE-DIR 0 "profiler dir from boot banner: $trace_dir"
+  idle_gate pre-S1 || { st FIRE4-ABORT 1 "endpoint not idle on the census boot"; dropin_remove; return 1; }
+
+  started=$SECONDS
+  st CENSUS-START 0 "kv_prefill_probe.py cold ${CENSUS_CTX} prefill salt $CENSUS_SALT; ~22s prefill, window armed mid-prefill"
+  timeout -k 60 900 "$PY" "$TOOLS/kv_prefill_probe.py" --base-url "$BASE" --arm fp8 \
+    --ctx "$CENSUS_CTX" --salt "$CENSUS_SALT" --arm-after-s 12 --window-s 10 \
+    --trace-dir "$trace_dir" --out-dir "$f4dir" --boot-log "$SLOG" \
+    > "$f4dir/census-run.log" 2>&1
+  rc=$?
+  st CENSUS-END $rc "rc=$rc t=$((SECONDS - started))s log=$f4dir/census-run.log inventory=$(ls "$f4dir"/inventory-* 2>/dev/null | tr '\n' ' ')"
+
+  # sicko:keep arm P has no producer twins, so liveness is the boot claim lines plus cutlass_scaled_mm kernel presence in the trace, not a tier line; a kernel that never appears is a wiring/eligibility gap.
+  inv=$(ls -t "$f4dir"/inventory-*.json 2>/dev/null | head -1)
+  if [[ -z $inv || ! -s $inv ]]; then
+    st G11 1 "FAIL: no inventory json produced; the profiler window missed the prefill or crashed (see census-run.log). arm-is-live UNPROVEN."
+    dropin_remove
+    return 1
+  fi
+  gemm_n=$("$PY" -c "import json,re,sys;d=json.load(open(sys.argv[1]));print(sum(int(v['n']) for n,v in d['kernels'].items() if re.search(r'$INT8_GEMM_RE',n,re.I)))" "$inv" 2>/dev/null || echo 0)
+  gemm_us=$("$PY" -c "import json,re,sys;d=json.load(open(sys.argv[1]));print(round(sum(float(v['us']) for n,v in d['kernels'].items() if re.search(r'$INT8_GEMM_RE',n,re.I)),1))" "$inv" 2>/dev/null || echo 0)
+  quant_n=$("$PY" -c "import json,re,sys;d=json.load(open(sys.argv[1]));print(sum(int(v['n']) for n,v in d['kernels'].items() if re.search(r'$INT8_QUANT_RE',n,re.I)))" "$inv" 2>/dev/null || echo 0)
+  if (( gemm_n > 0 && quant_n > 0 )); then verdict=LIVE
+  elif (( gemm_n > 0 )); then verdict=PARTIAL
+  else verdict=NOT-LIVE; fi
+  st G11-CENSUS "$([[ $verdict == LIVE ]] && echo 0 || echo 1)" "int8 cutlass GEMM calls=$gemm_n us=$gemm_us activation-quant calls=$quant_n in the prefill window verdict=$verdict (no timing claim from a profiled boot)"
+  cp -f "$inv" "$f4dir/census-inventory.json" 2>/dev/null
+  dropin_remove
+  st FIRE4-DONE "$([[ $verdict == LIVE ]] && echo 0 || echo 1)" "artifacts=$f4dir g11=$verdict gemm_n=$gemm_n quant_n=$quant_n el=$(elapsed)s"
+  return $rc
+}
+
+night2_preflight() {
+  [[ $(git -C "$V/vllm" rev-parse -q --verify "$CT_SHA^{tree}" 2>/dev/null) == "$CT_TREE" ]] \
+    || { st PREFLIGHT-ABORT 1 "the counter tip $CT_SHA is not in $V/vllm (tree=$(git -C "$V/vllm" rev-parse -q --verify "$CT_SHA^{tree}" 2>/dev/null)); deploy would land on the wrong tree"; RESTORED=1; exit 1; }
+  [[ -f $V/patchset/benchmark/kv_prefill_probe.py ]] \
+    || st PREFLIGHT-WARN 1 "kv_prefill_probe.py is missing on the box; fire 4 cannot run"
+  return 0
 }
 
 # salt_audit <role> <salt[:width]>...: OPS-AGENT rule 3, fresh salts only. Two draws share
@@ -1352,6 +1633,10 @@ if [[ ${1:-} == --cellstub ]]; then
   }
   st STUB 0 "out=$OUT: estimator, series guard, gates, cloud math, no endpoint"
   _cell R1 1 counter n7 "$N7_FILLS" "$N7_CONC" "$DEC" 1
+  echo "--- _cell lands a row of exactly the header width ---"
+  [[ $(awk -F'\t' 'NR == 2 { print NF }' "$ROWS") == $(awk -F'\t' 'NR == 1 { print NF }' "$ROWS") ]] \
+    && echo "OK: a full _cell row lands at $(awk -F'\t' 'NR==1{print NF}' "$ROWS") columns" \
+    || echo "BUG: _cell emitted $(awk -F'\t' 'NR==2{print NF}' "$ROWS") columns against a $(awk -F'\t' 'NR==1{print NF}' "$ROWS")-column header"
   echo "--- the 5 s reader and the bench 0.5 s reader agree ---"
   csv=$(ls "$OUT"/pool-R1-*.csv | head -1)
   cint=$(integrate_cycle "$csv" 7)
@@ -1495,6 +1780,59 @@ if [[ ${1:-} == --cellstub ]]; then
   SALT_DIR=$OUT/logs salt_audit busy 167505 || echo "OK: a salt whose stream range overlaps a spent one is refused"
   SALT_DIR=$OUT/logs salt_audit just-past 167511 && echo "OK: the draw after the spent n7 range (167500..167506) is clean"
   SALT_DIR=$OUT/logs salt_audit far 167620 && echo "OK: a salt 120 above the spent one passes"
+  echo "--- night 2: a sub-floor battery failure re-draws, an at-floor one aborts ---"
+  batt_calls=0
+  battery() {
+    batt_calls=$(( batt_calls + 1 ))
+    if [[ $1 == STUBrepro || $batt_calls -le 1 ]]; then
+      printf '          family    ok\n    array_nested    3/3\n  braces_unicode    2/3\n       two_calls    3/3\n\nvalid tool-call rate: 26/27 = 96.3%%\n' > "$OUT/battery-$1.log"
+      return 1
+    fi
+    printf '          family    ok\n    array_nested    3/3\n  braces_unicode    3/3\n       two_calls    3/3\n\nvalid tool-call rate: 27/27 = 100.0%%\n' > "$OUT/battery-$1.log"
+    return 0
+  }
+  qual=0; rc=0; batt_calls=0
+  battery_step STUBsub >/dev/null 2>&1
+  grep -q 'BATTERY-NONREPRO-STUBsub|0' "$STATUS" && (( qual == 0 )) && (( batt_calls == 2 )) \
+    && echo "OK: a sub-floor family failure re-drew, passed, and did not trip the quality abort" || echo "BUG: a sub-floor failure was read as an arm quality result"
+  qual=0; rc=0; batt_calls=0
+  battery_step STUBrepro >/dev/null 2>&1
+  grep -q 'BATTERY-REPRO-STUBrepro|1' "$STATUS" && (( qual == 1 )) \
+    && echo "OK: a sub-floor failure that reproduces is still a quality result" || echo "BUG: a reproducing failure was called a lottery"
+  battery() {
+    batt_calls=$(( batt_calls + 1 ))
+    printf '          family    ok\n    long_context    2/3\n       two_calls    3/3\n\nvalid tool-call rate: 26/27 = 96.3%%\n' > "$OUT/battery-$1.log"
+    return 1
+  }
+  qual=0; rc=0; batt_calls=0
+  battery_step STUBfloor >/dev/null 2>&1
+  grep -q 'BATTERY-ATFLOOR-STUBfloor|1' "$STATUS" && (( batt_calls == 1 )) && (( qual == 1 )) \
+    && echo "OK: an at-floor (long_context) failure aborts on the first read with no re-draw" || echo "BUG: an at-floor failure was waved through or re-drawn"
+  echo "--- night 2: the arm claim sites and the census gate ---"
+  printf 'pool_tokens=5,173,134\nmax_num_batched_tokens=9728\nmax_num_seqs_line=\x27max_num_seqs\x27: 8\ndecode_grid_line=decode_cudagraph_capture_request_sizes\x27: [1, 2, 3, 4, 5, 6, 7, 8]\nnum_speculative_tokens=4\ngroup_sizes=kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)\nzero_token_metric_lines=4\nquant_env_state=arm=1 min_m=2048 \nquant_arm_on=1\nquant_min_m=2048\nforeign_env_lines=0\nprofile_route_lines=0\nerror_lines=0\ntraceback_lines=0\nclaim_line_lines=5\nclaim_line=Dense bf16 linears scored as W8A8 int8 via CUTLASS from batch M=2048: 39 of 151\nclaim_sites=3/14 33/128 36/138 36/138 39/151 \nt2_wiring_lines=0\nspeculative_config=speculative_config\x27: {\x27method\x27: \x27mtp\x27\n' > "$OUT/boot-arm-n2.txt"
+  gate "$OUT/boot-arm-n2.txt" arm-p2048 >/dev/null 2>&1 && claim_sites_eq "$OUT/boot-arm-n2.txt" >/dev/null && grep -q 'G1-SITES|0' <(tail -1 "$STATUS") \
+    && echo "OK: an arm boot at the certified 147 sites passes the claim-site gate" || echo "BUG: the certified arm boot was refused"
+  sed 's|claim_sites=3/14 33/128 36/138 36/138 39/151|claim_sites=3/14 33/128 36/138 36/138 40/151|' "$OUT/boot-arm-n2.txt" > "$OUT/boot-arm-moved.txt"
+  claim_sites_eq "$OUT/boot-arm-moved.txt" >/dev/null 2>&1 || echo "OK: a moved count (40 of 151) aborts: the arm is not the arm"
+  sed 's/claim_line_lines=5/claim_line_lines=4/' "$OUT/boot-arm-n2.txt" > "$OUT/boot-arm-4site.txt"
+  claim_sites_eq "$OUT/boot-arm-4site.txt" >/dev/null 2>&1 || echo "OK: four claim sites instead of five aborts"
+  gate "$OUT/boot-arm-n2.txt" arm-p2048 >/dev/null 2>&1 && echo "OK: the arm timing boot is accepted without a profiler route"
+  gate "$OUT/boot-arm-n2.txt" arm-p2048-census >/dev/null 2>&1 || echo "OK: a census boot with no /start_profile route is rejected"
+  sed 's/profile_route_lines=0/profile_route_lines=1/' "$OUT/boot-arm-n2.txt" > "$OUT/boot-arm-census.txt"
+  gate "$OUT/boot-arm-census.txt" arm-p2048-census >/dev/null 2>&1 && echo "OK: a census boot carrying the profiler route is accepted"
+  gate "$OUT/boot-arm-census.txt" arm-p2048 >/dev/null 2>&1 || echo "OK: a profiler route on a timing boot is still rejected"
+  echo "--- night 2: the paired C1 delta table shape ---"
+  rows_header > "$ROWS"
+  printf 'R6\t180910\tcounter\tc1\t100\t1\t985,703\t67.3\t67.4\t87.8\t11,188\t47\t199\t208\t4.94\t0\t100\t4.76\t0\t24.75\t2490\t831\t33.9\t0.750\t0.250\t118.04\t1\tyes\t24.55\t5.0\t204.1\t\t24.29\t15.1\t2436\t24.29\tok\thist[1:3]\tgen=204 cycleC=24.55\tint=24.29 int_s=15.1\n' >> "$ROWS"
+  printf 'P1\t180910\tarm-p2048\tc1\t100\t1\t985,703\t64.1\t64.2\t84.6\t11,650\t47\t199\t208\t4.94\t0\t100\t4.90\t0\t24.75\t2490\t831\t33.9\t0.750\t0.250\t118.04\t1\tyes\t24.55\t5.0\t204.1\t5,173,134\t24.72\t15.1\t2436\t24.72\tok\thist[1:3]\tgen=204 cycleC=24.55\tint=24.72 int_s=15.1\n' >> "$ROWS"
+  p_ttft=$(awk -F'\t' 'NR>1 && $4=="c1" && $3=="arm-p2048" && $2==180910 && $37=="ok" {print $8+0}' "$ROWS" | tail -1)
+  c_ttft=$(awk -F'\t' 'NR>1 && $4=="c1" && $1=="R6" && $37=="ok" {print $8+0}' "$ROWS" | tail -1)
+  awk -v a="$p_ttft" -v c="$c_ttft" 'BEGIN { d = (a - c) * 100 / c; if (d < -2.8 && d > -6.0) exit 0; exit 1 }' \
+    && echo "OK: the paired lookup reads arm=$p_ttft vs control=$c_ttft as a $(( $(awk -v a="$p_ttft" -v c="$c_ttft" 'BEGIN{printf "%.0f",(a-c)*100/c}') ))% TTFT move" \
+    || echo "BUG: the paired arm/control lookup did not yield a plausible TTFT move"
+  echo "--- night 2: sigma over arm rows ---"
+  write_sigma "$ROWS" "$OUT/sigma-arm.json" '^P1$' "cellstub arm"
+  grep -q '"c1.ttft"' "$OUT/sigma-arm.json" && echo "OK: the arm sigma table builds from P1 rows" || echo "BUG: no arm sigma table"
   rm -rf "$OUT"; exit 0
 fi
 
@@ -1569,11 +1907,16 @@ st BOOT-LIST 0 "fire=$FIRE boots=$BOOTS"
 st START 0 "host=$(hostname) out=$OUT prod=$PROD_SHA counter=$CT_SHA dec=$DEC salts_c7[${SALTS_C7[*]}] salts_c1[${SALTS_C1[*]}] ref_salt=$REF_BATTERY_SALT estimator=integrated(SPEC 6.1) cupti=off"
 [[ -f $ROWS ]] && mv "$ROWS" "$ROWS.$(date -u +%Y%m%dT%H%M%SZ)"
 rows_header > "$ROWS"
-if [[ $BOOTS != *R1* ]]; then
+# Night 2 (fire 3) pairs by salt against the fire-2 control rows, so it carries the
+# R-series from the previous archived table even though it boots no R label itself.
+if [[ $BOOTS != *R1* || $FIRE == 3 || $FIRE == 4 ]]; then
   PREV_ROWS=$(ls -1t "$ROWS".2* 2>/dev/null | head -1)
   if [[ -n ${PREV_ROWS:-} ]] && grep -qE '^R[1-6]' "$PREV_ROWS"; then
     grep -E '^R[1-6]' "$PREV_ROWS" >> "$ROWS"
     st SEED-CLOUD 0 "carried the re-anchor rows from $PREV_ROWS so a subset fire still has its cloud"
+  elif [[ -s $OUT/../0005B/rows.tsv ]] && grep -qE '^R[1-6]' "$OUT/../0005B/rows.tsv"; then
+    grep -E '^R[1-6]' "$OUT/../0005B/rows.tsv" >> "$ROWS"
+    st SEED-CLOUD 0 "carried the re-anchor rows from the live $OUT rows.tsv"
   else
     st SEED-CLOUD 0 "SKIP: no earlier R-series rows on disk; the cloud builds as this fire boots"
   fi
@@ -1615,6 +1958,7 @@ if [[ $FIRE == 2 || $FIRE == all ]]; then
   for e in "${BOOT_PLAN[@]}"; do
     want "${e%%=*}" || continue
     shape=${e#*=}; shape=${shape%%:*}; salt=${e##*:}
+    [[ $shape == census ]] && continue
     conc=$C1_CONC; [[ $shape == n7 ]] && conc=$N7_CONC
     planned="$planned $salt:$conc"
   done
@@ -1622,6 +1966,13 @@ if [[ $FIRE == 2 || $FIRE == all ]]; then
     || { st PREFLIGHT-ABORT 1 "a salt this run will draw overlaps a salt the box spent in the last 24 h"; RESTORED=1; exit 1; }
   [[ $(git -C "$V/vllm" rev-parse -q --verify "$CT_SHA^{tree}" 2>/dev/null) == "$CT_TREE" ]] \
     || { st PREFLIGHT-ABORT 1 "the counter tip $CT_SHA is not in $V/vllm (tree=$(git -C "$V/vllm" rev-parse -q --verify "$CT_SHA^{tree}" 2>/dev/null)); deploy would land on the wrong tree"; RESTORED=1; exit 1; }
+fi
+if [[ $FIRE == 3 || $FIRE == 4 || $FIRE == all ]]; then
+  [[ -s $CORPUS ]] || st PREFLIGHT-ABORT 1 "the capture corpus $CORPUS is missing; fire 3 quality gates have no fixed prompt set"
+  night2_preflight
+fi
+if [[ $FIRE == 3 ]]; then
+  [[ -s $OUT/sigma2.json ]] || st PREFLIGHT-WARN 1 "no sigma2.json on disk; the paired C1 verdict will read its control rows from rows.tsv only"
 fi
 idle_gate preflight || { st PREFLIGHT-ABORT 1 "endpoint not idle at preflight: another tenant"; RESTORED=1; exit 1; }
 
@@ -1642,11 +1993,30 @@ if [[ $FIRE == 2 || $FIRE == all ]]; then
   fi
 fi
 
+# Fire 3 arms P2048 and reads gates, quality, then the deciding cells. A quality
+# abort returns 2 and skips only the speed cells. Fire 4 runs the G11 census on the
+# same tree either way: a kernel census on a live-but-rejected boot separates a
+# wiring gap from a real speed null (night-2 card 4.2).
+F3RC=0
+if [[ $FIRE == 3 || $FIRE == all ]]; then
+  fire3; F3RC=$?
+  (( F3RC == 0 )) || rc=1
+  case $F3RC in
+    2) st F3-VERDICT-HINT 1 "fire 3 aborted on a quality floor; the verdict is quality-REGRESSION or LOSSY, read the arm-vs-shipped files" ;;
+    1) st F3-VERDICT-HINT 0 "fire 3 spent the deciding cells with a soft miss; run the paired analysis before the verdict" ;;
+    0) st F3-VERDICT-HINT 0 "fire 3 clean; run the paired C1 analysis against sigma2" ;;
+  esac
+fi
+if [[ $FIRE == 4 || $FIRE == all ]]; then
+  [[ $FIRE == all ]] && st FIRE4-PRECHECK 0 "fire 4 runs on the arm tree even after a fire 3 quality abort (census on the same tree is diagnostic)"
+  fire4 || rc=1
+fi
+
 st PHASE 0 "restore shipped"
 restore || rc=1
 unset -f post_banner_slice 2>/dev/null
 st SERIES-CHECK 0 "${#SERIES_OK[@]} per-boot series archived: ${SERIES_OK[*]:-none}"
-(( ${#SERIES_OK[@]} > 0 )) || [[ $FIRE == 1 ]] || { st SERIES-FATAL 1 "fire 2 closed no per-boot series; the re-anchor is a spend with no re-analysis path"; rc=1; }
+(( ${#SERIES_OK[@]} > 0 )) || [[ $FIRE == 1 || $FIRE == 4 ]] || { st SERIES-FATAL 1 "fire $FIRE closed no per-boot series; the re-anchor is a spend with no re-analysis path"; rc=1; }
 st PROD-HEALTH 0 "head=$(git -C "$V/vllm" rev-parse HEAD) tree=$(git -C "$V/vllm" rev-parse 'HEAD^{tree}') unit=$(systemctl --user is-active qwen38-fn.service) health=$(curl -s -m 8 -o /dev/null -w '%{http_code}' "$BASE/health") dropin=$(ls -d "$DROPIN" 2>/dev/null || echo none) last_good=$(cut -d' ' -f1 "$V/state/last_good" 2>/dev/null) zero_lines=$(counter_metric_lines) quant_env=[$(quant_env_state)] $(fmt "$(snap)")"
 st DONE $rc "rows=$ROWS fire=$FIRE boots=$BOOTS series=${#SERIES_OK[@]} sigma2=$( [[ -s $OUT/sigma2.json ]] && echo yes || echo no) el=$(elapsed)s"
 tar czf "$OUT/sessionB.tgz" -C "$OUT" . 2>/dev/null

@@ -1,0 +1,4 @@
+salt	arm_ctl	ttft_arm	ttft_ctl	ttft_delta_pct	in_arm	in_ctl	in_delta_pct
+180910	R6	na	67.3	na	na	11188	na
+180911	R4	63.8	67.2	-5.060	11717	11244	+4.207
+180912	R5	63.7	67.5	-5.630	11728	11208	+4.640
