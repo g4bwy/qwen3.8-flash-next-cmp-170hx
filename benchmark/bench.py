@@ -40,6 +40,10 @@
 #   acc win          1 + accepted/drafts over the all-decoding window only,
 #                    diffed from the 0.5 s counter samples; "-" when the cell
 #                    is too short or the window holds no sample pair
+#   each tok         mean realised prompt tokens per stream. The total is the
+#                    server's own prompt_tokens sum, so this is the true mean
+#                    when stream prompts share a prefix the server counts once
+#                    (as --short-prompts does); it equals depth for unique ones
 #   bg               drafts the idle probes found around the cell (before plus
 #                    after it); nonzero means other traffic polluted acc and
 #                    the rate columns
@@ -508,11 +512,19 @@ def fmt_tel(tel):
     return f"{link}/{max(peaks):.0f}W" if peaks else f"{link}/n/a"
 
 
-def run_cell(base, model, depth, n, cpt, salt, decode, timeout, tag=None):
+def run_cell(base, model, depth, n, cpt, salt, decode, timeout, tag=None,
+             short_prompts=0):
     prompts = [
         build_prompt(depth, cpt, salt + i, tail_for("repeat", salt + i), task="repeat")
         for i in range(n)
     ]
+    if short_prompts and n > short_prompts:
+        # An identical short prompt in more than `short_prompts` slots makes the
+        # server count its prefix once, so the pool holds a single prefill.
+        filler = build_prompt(depth, cpt, salt - 1, tail_for("repeat", salt - 1),
+                              task="repeat")
+        prompts[short_prompts:] = [filler + f" Stream {i}." for i in
+                                   range(short_prompts, n)]
     bg_drafts_pre, bg_gen_pre = idle_probe(base, timeout)
     before = metrics(base, timeout)
     t0 = time.time()
@@ -565,7 +577,8 @@ def run_cell(base, model, depth, n, cpt, salt, decode, timeout, tag=None):
     cycle = integrate_cycle(counter_samples, decode_start, decode_end)
     return {
         "concurrency": n,
-        "prompt_tokens_each": round(ptoks / n),
+        "prompt_tokens_each": round(ptoks / max(1, sum(
+            1 for r in runs if r["usage"].get("prompt_tokens")))),
         "ttft_mean_s": sum(ttfts) / len(ttfts),
         "ttft_p95_s": percentile(ttfts, 95),
         "ttft_max_s": max(ttfts),
@@ -662,6 +675,14 @@ def main():
     )
     ap.add_argument("--json", default=None, help="also dump results to this file")
     ap.add_argument(
+        "--short-prompts",
+        type=int,
+        default=0,
+        help="build only the first N stream prompts and reuse the last one for "
+        "the rest, so the server caches its prefix once and the pool holds a "
+        "single prefill. Default 0 keeps every prompt unique.",
+    )
+    ap.add_argument(
         "--cooldown",
         type=float,
         default=0.0,
@@ -714,7 +735,7 @@ def main():
             print(f"| starting {tag} at {time.strftime('%H:%M:%S')}", flush=True)
             row = run_cell(
                 args.base_url, model, depth, n, cpt, salt, args.decode,
-                args.timeout, tag=tag,
+                args.timeout, tag=tag, short_prompts=args.short_prompts,
             )
             row["fill_pct"] = pct
             salt += 100
