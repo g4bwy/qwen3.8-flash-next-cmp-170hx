@@ -237,10 +237,10 @@ def cells(text):
 head = literal_block(SRC, "| fill % |")
 row = literal_block(SRC, "| {pct:g} |")
 sep = literal_block(SRC, '"|---:')
-check("separator has 15 columns", sep.count("---:") == 15)
-check("header has 15 columns", len(cells(head)) == 15)
-check("header ends with the new columns",
-      cells(head)[-3:] == ["match", "acc win", "bg"])
+check("separator has 16 columns", sep.count("---:") == 16)
+check("header has 16 columns", len(cells(head)) == 16)
+check("header ends with the cycle column",
+      cells(head)[-3:] == ["acc win", "bg", "cycle int ms"])
 check("row prints as many cells as the header", len(cells(row)) == len(cells(head)))
 check(
     "row formats the new cells",
@@ -253,6 +253,95 @@ check("fmt_pct rounds to nearest", bench.fmt_pct(0.9849) == "98")
 check("fmt_pct missing", bench.fmt_pct(None) == "-")
 check("fmt2 two decimals", bench.fmt2(3.14159) == "3.14")
 check("fmt2 missing", bench.fmt2(None) == "-")
+
+# --- (f) integrated-cycle estimator (0005B SPEC 6.1) ------------------------
+COUNTERS_BOTH = (
+    "# HELP vllm:iteration_tokens_total_count Count of engine calls\n"
+    'vllm:iteration_tokens_total_count{engine="0",model_name="m"} 1000.0\n'
+    'vllm:iteration_tokens_total_sum{engine="0",model_name="m"} 25000.0\n'
+    'vllm:zero_token_steps_total{engine="0",model_name="m"} 500.0\n'
+    'vllm:zero_token_steps_total{engine="1",model_name="m"} 250.0\n'
+    'vllm:spec_decode_num_drafts_total{engine="0",model_name="m"} 10.0\n'
+    'vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="m"} 40.0\n'
+    'vllm:generation_tokens_total{engine="0",model_name="m"} 900.0\n'
+)
+c = bench.step_counters(COUNTERS_BOTH)
+check("step counter read skips the histogram sum", c["iter_count"] == 1000.0)
+check("step counter read sums every engine label", c["zero_steps"] == 750.0)
+check("step counter presence is reported", c["zero_seen"] is True)
+shipped = COUNTERS_BOTH.replace(
+    'vllm:zero_token_steps_total{engine="0",model_name="m"} 500.0\n'
+    'vllm:zero_token_steps_total{engine="1",model_name="m"} 250.0\n', "")
+c_ship = bench.step_counters(shipped)
+check("a tree without the step counter says so",
+      c_ship["zero_seen"] is False and c_ship["zero_steps"] == 0.0)
+_reads = []
+
+
+def _fake_get_text(url, timeout):
+    _reads.append(url)
+    return COUNTERS_BOTH
+
+
+_real_get_text = bench.get_text
+bench.get_text = _fake_get_text
+_sample = bench.counter_sample("http://x:8000", 5)
+bench.get_text = _real_get_text
+check("one /metrics read carries the drafter and the step counters",
+      len(_reads) == 1 and _reads[0].endswith("/metrics")
+      and _sample["drafts"] == 10.0 and _sample["accepted"] == 40.0
+      and _sample["iter_count"] == 1000.0 and _sample["zero_steps"] == 750.0
+      and _sample["zero_seen"] is True)
+
+
+def cadence(t0, n, d_iter, d_zero, zero_seen=True, dt=0.5):
+    return [
+        (t0 + i * dt, 30.0 * i, 90.0 * i, d_iter * i, d_zero * i, zero_seen)
+        for i in range(n)
+    ]
+
+
+# 20 calls per 0.5 s sample is 40 calls/s, and 1000 * PP_CALLS / 40 is 100 ms.
+flat = cadence(2000.0, 80, 20.0, 0.0)
+got = bench.integrate_cycle(flat, 2000.0, 2039.5)
+check("integrated cycle hand value", abs(got["cycle_ms"] - 100.0) < 1e-9)
+check("integrated interval is the window it was given",
+      abs(got["interval_s"] - 39.5) < 1e-9)
+check("integrated call count is both counters", got["calls"] == 1580.0)
+check("sub-window median tracks a flat cadence",
+      abs(got["sub_median_ms"] - 100.0) < 1e-9)
+check("sub-windows are non-overlapping 2 s slices", got["sub_windows"] == 19)
+pre = [(1900.0 + i * 0.5, 0.0, 0.0, 40000.0 + 200.0 * i, 0.0, True)
+       for i in range(20)]
+check("samples outside the bounds are not counted",
+      abs(bench.integrate_cycle(pre + flat, 2000.0, 2039.5)["cycle_ms"] - 100.0)
+      < 1e-9)
+check("no claim under 10 s",
+      bench.integrate_cycle(flat, 2000.0, 2009.0) is None)
+check("no claim when the tree has no step counter",
+      bench.integrate_cycle(cadence(2000.0, 80, 20.0, 0.0, zero_seen=False),
+                            2000.0, 2039.5) is None)
+check("no claim under 200 calls",
+      bench.integrate_cycle(cadence(2000.0, 80, 1.0, 0.0), 2000.0, 2039.5) is None)
+check("a thin window with no sample pair yields nothing",
+      bench.integrate_cycle(flat, 2000.0, 2000.1) is None)
+steps = []
+_it, _t = 0.0, 2000.0
+while _t <= 2039.5 + 1e-9:
+    steps.append((_t, 0.0, 0.0, _it, 0.0, True))
+    _it += 20.0 if _t < 2020.0 else 40.0
+    _t += 0.5
+split = bench.integrate_cycle(steps, 2000.0, 2039.5)
+check("a cadence step lands the integral between the halves",
+      66.0 < split["cycle_ms"] < 100.0)
+check("the sub-window median names one half, so the split is visible",
+      split["sub_median_ms"] in (50.0, 100.0)
+      and split["sub_median_ms"] != round(split["cycle_ms"], 3))
+check("zero-token steps enter the denominator",
+      abs(bench.integrate_cycle(cadence(2000.0, 80, 10.0, 10.0),
+                                2000.0, 2039.5)["cycle_ms"] - 100.0) < 1e-9)
+check("the run_cell contract publishes the read", '"cycle_int_ms"' in SRC)
+check("the legacy column stays marked non-deciding", "cycleC stays legacy" in SRC)
 
 print()
 print("SELFTEST " + ("FAILED: " + ", ".join(FAILS) if FAILS else "PASSED"))

@@ -44,6 +44,15 @@
 #                    after it); nonzero means other traffic polluted acc and
 #                    the rate columns
 #
+#   cycle int ms     plateau cycle wall integrated over the all-decoding window
+#                    (0005B SPEC 6.1): 1000 * PP_CALLS * interval / calls, where
+#                    calls is the sum of vllm:iteration_tokens_total_count and
+#                    vllm:zero_token_steps_total. The best of the half dozen 5 s
+#                    samples an n7 cell yields is an order statistic biased about
+#                    2.7% low, so this column decides and cycleC stays legacy.
+#                    "-" when the window is under 10 s or under 200 calls, or the
+#                    tree publishes no zero-token-step counter.
+#
 # Under each row prints "tel=<gen>x<lanes>/<peak W>": the lowest PCIe link state
 # and the highest power draw any GPU reached while that cell ran. Idle 170HX
 # links renegotiate down, so the sampler runs in a separate process during the
@@ -70,7 +79,22 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from mtp_ab_probe import REPEAT_SENTENCE, build_prompt, calibrate, metrics, tail_for
+from mtp_ab_probe import (
+    REPEAT_SENTENCE,
+    build_prompt,
+    calibrate,
+    get_text,
+    metrics,
+    parse_metrics,
+    tail_for,
+)
+
+# 0005B SPEC 6.1: one engine call per pipeline stage per step, and the floor
+# below which an integrated cycle read is not a measurement.
+PP_CALLS = 4
+CYCLE_MIN_INTERVAL_S = 10.0
+CYCLE_MIN_CALLS = 200
+CYCLE_SUB_WINDOW_S = 2.0
 
 
 def stream_run(base, model, prompt, max_tokens, timeout):
@@ -130,24 +154,117 @@ def percentile(xs, p):
     return xs[f] + (xs[c] - xs[f]) * (k - f)
 
 
+def step_counters(text):
+    """The two step counters of the integrated-cycle estimator, one /metrics body.
+
+    zero_token_steps_total exists only on the counter tree. Without it the no-op
+    half of the split cadence is invisible and every calls-based cycle read is
+    wrong by that share, so the absence is reported instead of a number.
+    """
+    wanted = {
+        "vllm:iteration_tokens_total_count": "iter_count",
+        "vllm:zero_token_steps_total": "zero_steps",
+    }
+    out = {"iter_count": 0.0, "zero_steps": 0.0, "zero_seen": False}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.rsplit(" ", 1)
+        if len(fields) != 2:
+            continue
+        name = wanted.get(fields[0].split("{", 1)[0])
+        if name is None:
+            continue
+        try:
+            out[name] += float(fields[1])
+        except ValueError:
+            continue
+        if name == "zero_steps":
+            out["zero_seen"] = True
+    return out
+
+
+def counter_sample(base, timeout):
+    """One /metrics read: the drafter counters and the two step counters.
+
+    The estimator's denominator and the acceptance window must come from the same
+    sample instant, so they share one request instead of adding one.
+    """
+    text = get_text(base.rstrip("/") + "/metrics", timeout)
+    m = parse_metrics(text)
+    m.update(step_counters(text))
+    return m
+
+
+def integrate_cycle(counter_samples, t_start, t_end, pp_calls=PP_CALLS,
+                    min_interval=CYCLE_MIN_INTERVAL_S,
+                    min_calls=CYCLE_MIN_CALLS,
+                    sub_window=CYCLE_SUB_WINDOW_S):
+    """Cycle wall over [t_start, t_end], integrated instead of best-of-samples.
+
+    Entries are (absolute time, drafts, accepted, iter_count, zero_steps,
+    zero_seen). None when the window holds no sample pair, spans under
+    min_interval, saw fewer than min_calls, or the tree publishes no zero-token
+    step counter, because then the calls denominator is not the call count. The
+    sub-window median is a stability read over non-overlapping sub_window
+    slices; it never gates.
+    """
+    inside = [s for s in counter_samples if t_start <= s[0] <= t_end]
+    if len(inside) < 2 or not inside[-1][5]:
+        return None
+    lo, hi = inside[0], inside[-1]
+    interval = hi[0] - lo[0]
+    calls = (hi[3] - lo[3]) + (hi[4] - lo[4])
+    if interval < min_interval or calls < min_calls:
+        return None
+    subs = []
+    edge = lo[0]
+    while edge + sub_window <= hi[0]:
+        nxt = edge + sub_window
+        pair = [s for s in inside if edge <= s[0] <= nxt]
+        if len(pair) >= 2:
+            dt = pair[-1][0] - pair[0][0]
+            dc = (pair[-1][3] - pair[0][3]) + (pair[-1][4] - pair[0][4])
+            if dt > 0 and dc > 0:
+                subs.append(1000.0 * pp_calls * dt / dc)
+        edge = nxt
+    return {
+        "cycle_ms": 1000.0 * pp_calls * interval / calls,
+        "interval_s": interval,
+        "calls": calls,
+        "samples": len(inside),
+        "sub_median_ms": percentile(subs, 50) if subs else None,
+        "sub_windows": len(subs),
+    }
+
+
 def gen_sampler(base, t0, stop, samples, timeout, tag=None, counter_samples=None):
     """Aggregate generation tok/s samples every 0.5 s until stopped.
 
-    counter_samples, when passed, collects (absolute time, drafts, accepted)
-    so the caller can diff the drafter counters over an inner window instead of
-    the whole cell. The times are absolute because the window bounds are read
-    off the stream events, not off t0.
+    counter_samples, when passed, collects (absolute time, drafts, accepted,
+    iter_count, zero_steps, zero_seen) so the caller can diff the drafter and
+    step counters over an inner window instead of the whole cell. The times are
+    absolute because the window bounds are read off the stream events, not off t0.
     """
     prev_t = time.time()
-    prev = metrics(base, timeout)
+    prev = counter_sample(base, timeout)
     beat = prev_t
     while not stop.wait(0.5):
         t = time.time()
-        now = metrics(base, timeout)
+        now = counter_sample(base, timeout)
         rate = (now["gen_tokens"] - prev["gen_tokens"]) / (t - prev_t)
         samples.append((t - t0, rate))
         if counter_samples is not None:
-            counter_samples.append((t, now["drafts"], now["accepted"]))
+            counter_samples.append(
+                (
+                    t,
+                    now["drafts"],
+                    now["accepted"],
+                    now.get("iter_count", 0.0),
+                    now.get("zero_steps", 0.0),
+                    now["zero_seen"],
+                )
+            )
         prev_t, prev = t, now
         if tag and t - beat >= 30.0:
             print(
@@ -445,6 +562,7 @@ def run_cell(base, model, depth, n, cpt, salt, decode, timeout, tag=None):
     # finish; the counters diffed over that slice exclude the prefill drafts.
     decode_start = max(r["first"] for r in runs)
     decode_end = min(r["end"] for r in runs)
+    cycle = integrate_cycle(counter_samples, decode_start, decode_end)
     return {
         "concurrency": n,
         "prompt_tokens_each": round(ptoks / n),
@@ -459,6 +577,18 @@ def run_cell(base, model, depth, n, cpt, salt, decode, timeout, tag=None):
         "samples": [[round(t, 2), round(v, 2)] for t, v in samples],
         "mean_acceptance_length": 1.0 + accepted / drafts if drafts else float("nan"),
         "acc_window_len": window_acc(counter_samples, decode_start, decode_end),
+        "cycle_int_ms": None if cycle is None else round(cycle["cycle_ms"], 3),
+        "cycle_int_interval_s": (
+            None if cycle is None else round(cycle["interval_s"], 2)
+        ),
+        "cycle_int_calls": None if cycle is None else cycle["calls"],
+        "cycle_int_sub_median_ms": (
+            None
+            if cycle is None or cycle["sub_median_ms"] is None
+            else round(cycle["sub_median_ms"], 3)
+        ),
+        "cycle_int_windows": None if cycle is None else cycle["sub_windows"],
+        "cycle_int_basis": "integrated" if cycle else "no-cycle-interval",
         "tail_match_frac": tail_match(texts),
         "completion_sha256": completion_hash(texts),
         "per_stream_sha256": [
@@ -557,11 +687,11 @@ def main():
     print(
         "| fill % | conc | each tok | TTFT mean s | TTFT p95 s | wall s "
         "| in tok/s | out tok/s | win avg tok/s/req | sust agg tok/s "
-        "| acc len | preempt | match | acc win | bg |"
+        "| acc len | preempt | match | acc win | bg | cycle int ms |"
     )
     print(
-        "|---:|---:|---:|---:|---:|---:|---:|---:"
-        "|---:|---:|---:|---:|---:|---:|---:|"
+        "|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "---:|---:|---:|---:|---:|---:|---:|---:|"
     )
     rows = []
     salt = args.salt if args.salt is not None else int(time.time()) // 10 * 10
@@ -597,10 +727,24 @@ def main():
                 f"| {row['mean_acceptance_length']:.2f} "
                 f"| {row['preemptions']:.0f} | {fmt_pct(row['tail_match_frac'])} "
                 f"| {fmt2(row['acc_window_len'])} "
-                f"| {row['bg_drafts_pre'] + row['bg_drafts_post']:.0f} |",
+                f"| {row['bg_drafts_pre'] + row['bg_drafts_post']:.0f} "
+                f"| {fmt2(row['cycle_int_ms'])} |",
                 flush=True,
             )
             print(f"  tel={fmt_tel(row['telemetry'])}", flush=True)
+            if row["cycle_int_ms"] is not None:
+                print(
+                    f"  cycle_int={row['cycle_int_ms']:.2f}ms over "
+                    f"{row['cycle_int_interval_s']:.1f}s, "
+                    f"{row['cycle_int_calls']:.0f} calls, "
+                    f"{row['cycle_int_windows']} sub-windows, "
+                    f"sub-median {fmt2(row['cycle_int_sub_median_ms'])}ms "
+                    "(stability read, never a gate)",
+                    flush=True,
+                )
+            else:
+                print("  cycle_int=absent (no interval, or no step counters)",
+                      flush=True)
             if row["bg_drafts_pre"] or row["bg_drafts_post"]:
                 print(
                     f"  WARNING: background traffic during cell ({tag}): "
