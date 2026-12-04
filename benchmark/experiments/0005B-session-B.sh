@@ -123,7 +123,10 @@ MIN_SERIES_ROWS_N7=40
 MIN_SERIES_ROWS_C1=12
 FIRE1_SOFT_CAP=2400
 
-[[ ${1:-} == --cellstub || ${1:-} == --step0 ]] || mkdir -p "$OUT"
+case ${1:-} in
+  --cellstub | --step0 | --reindex) ;;
+  *) mkdir -p "$OUT" ;;
+esac
 CAMPAIGN_T0=$(date +%s)
 
 now() { date -u +%FT%TZ; }
@@ -659,6 +662,13 @@ emit_row() {
   local label=$1 salt=$2 mode=$3 shape=$4 clog=$5 extra=$6 line
   line=$(grep -E '^\| *[0-9.]+ *\| *[0-9]+ *\|' "$clog" | tail -1)
   [[ -z $line ]] && { st ROW-MISSING-$label 1 "no table row in $clog"; return 1; }
+  local want_col row_col
+  want_col=$(awk -F'\t' 'NR == 1 { print NF; exit }' "$ROWS")
+  row_col=$(( 4 + 16 + $(printf '%s' "$extra" | awk -F'\t' '{ print NF }') ))
+  if (( row_col != want_col )); then
+    st ROW-WIDTH-$label 1 "the row carries $row_col columns and $ROWS has $want_col; the row is not written"
+    return 1
+  fi
   {
     printf '%s\t%s\t%s\t%s\t' "$label" "$salt" "$mode" "$shape"
     printf '%s\n' "$line" | tr -d '|' | awk '{ for (i = 1; i <= 16; i++) printf "%s\t", $i }'
@@ -746,7 +756,7 @@ _cell() {
   after_cell_series "$label" "$shape" "$nsamp" "$salt" \
     || st CELL-SERIES-$label-$salt 1 "the series guard failed; this draw cannot be re-integrated"
   emit_row "$label" "$salt" "$mode" "$shape" "$clog" \
-    "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+    "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
         "$dzero" "$diters" "$cps" "$share" "$real" "$cycle" "$maxrun" "$bmsame" \
         "${cms:-absent}" "$(plat_val tok_per_cycle "$plat")" "$(plat_val gen "$plat")" \
         "$(grep -m1 -oE 'pool_tokens=[0-9,]+' "$OUT/boot-$label.txt" 2>/dev/null | cut -d= -f2)" \
@@ -1043,33 +1053,31 @@ bootstrap_ci() {
 # instrument fix is measured, not claimed.
 write_sigma() {
   local rows=$1 out=$2 pat=$3 note=$4
-  local shapes='n7 c1' metrics line vals ci med lo hi sp
   {
-    printf '{\n  "source": "%s",\n  "rows": "%s",\n  "labels": "%s",\n  "metrics": {\n' \
+    printf '{\n  "source": "%s",\n  "rows": "%s",\n  "labels": "%s",\n  "column_map": "33=interval route over the 5 s pool series, 36=bench route over the 0.5 s series, 29=legacy best-window cycleC",\n  "metrics": {\n' \
       "$note" "$rows" "$pat"
-    local first=1 shape metric col legacy
-    for shape in $shapes; do
-      for metric in cycle_int_ms cycle_ms ttft in accwin tok_per_cycle noop_share int_s int_calls; do
-        col=$(awk -F'\t' -v m="$metric" 'NR==1 { for (i = 1; i <= NF; i++) if ($i == m) { print i; exit } }' "$rows")
-        [[ -z $col ]] && continue
-        vals=$(awk -F'\t' -v c="$col" -v sh="$shape" '
+    local first=1 shape pair metric col vals ci m_n med lo hi sp half mde legacy_csv
+    for shape in n7 c1; do
+      for pair in "cycle_int_ms 33" "cycle_int_ms_bench 36" "cycle_ms_legacy_cycleC 29" \
+                  "ttft 8" "wall 10" "in 11" "accwin 18" "acc 15" "tok_per_cycle 30" "noop_share 24"; do
+        set -- $pair; metric=$1; col=$2
+        vals=$(awk -F'\t' -v c="$col" -v sh="$shape" -v pat="$pat" '
           function num(x) { gsub(/,/, "", x); return x + 0 }
-          NR > 1 && $1 ~ pat && $4 == sh && $37 == "ok" && $c ~ /^[0-9.]+$/ { printf "%s ", num($c) }
-        ' pat="$pat" "$rows")
+          NR > 1 && $1 ~ pat && $4 == sh && $37 == "ok" && $c ~ /^[0-9,.]+$/ { printf "%s ", num($c) }' "$rows")
         [[ -z ${vals// } ]] && continue
         ci=$(bootstrap_ci "$vals" 167410)
         read -r m_n med lo hi <<< "$ci"
-        sp=$(awk -v v="$vals" 'BEGIN { n = split(v, a, " "); if (n < 2) { print "null"; exit }
-          lo = a[1]; hi = a[1]; s = 0
+        sp=$(awk -v v="$vals" 'BEGIN { n = split(v, a, " "); lo = a[1]; hi = a[1]; s = 0
           for (i = 1; i <= n; i++) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i]; s += a[i] }
           printf "%.4f", (hi - lo) / (s / n) * 100 }')
         med=$(awk -v v="$vals" 'BEGIN { n = split(v, a, " "); for (i = 2; i <= n; i++) { t = a[i]; for (j = i - 1; j >= 1 && a[j] > t; j--) a[j+1] = a[j]; a[j+1] = t }
           printf "%.4f", (n % 2) ? a[(n+1)/2] : (a[n/2] + a[n/2+1]) / 2 }')
-        [[ $m_n -lt 2 ]] && { lo=null; hi=null; }
-        local half=null mde=null
-        if [[ $lo != null ]]; then
+        half=null; mde=null
+        if [[ $m_n -ge 2 ]]; then
           half=$(awk -v l="$lo" -v h="$hi" -v m="$med" 'BEGIN { printf "%.3f", (h - l) / 2 / m * 100 }')
           mde=$(awk -v l="$lo" -v h="$hi" -v m="$med" 'BEGIN { printf "%.3f", (h - l) / m * 100 }')
+        else
+          lo=null; hi=null
         fi
         (( first == 0 )) && printf ',\n'
         first=0
@@ -1398,6 +1406,17 @@ if [[ ${1:-} == --cellstub ]]; then
   }
   mkcloud 0 0.02 0.02; kill_switch cycle_int_ms && echo "OK: a 0.1% integrated cloud passes the ${CLOUD_GATE_PCT}% gate"
   mkcloud 0 0.9 0.02; kill_switch cycle_int_ms || echo "OK: a 4% integrated cloud trips the ${CLOUD_GATE_PCT}% gate"
+  echo "--- every emitted row carries exactly the header's column count ---"
+  rows_header > "$ROWS"
+  emit_row RW 1 counter n7 "$OUT/clean-missing.log" "$(printf 'a\tb')" >/dev/null 2>&1 || true
+  printf '| 67 | 7 | 660,223 | 264.0 | 312.0 | 350.0 | 13,208 | 82 | 59.7 | 819 | 4.92 | 0 | 97 | 4.95 | 0 | 43.10 |\n' > "$OUT/w.log"
+  emit_row RW 1 counter n7 "$OUT/w.log" "$(printf 'a\tb\tc\td\te\tf\tg\th\ti\tj\tk\tl\tm\tn\to\tp\tq\tr\ts\tt')" \
+    && [[ $(awk -F'\t' 'NR == 2 { print NF }' "$ROWS") == $(awk -F'\t' 'NR == 1 { print NF }' "$ROWS") ]] \
+    && echo "OK: a 20-field extra block lands on the 40-column header" \
+    || echo "BUG: the emitted row width does not match the header"
+  emit_row RW2 1 counter n7 "$OUT/w.log" "$(printf 'a\tb\tc')" >/dev/null 2>&1 \
+    && echo "BUG: a short extra block was written" \
+    || echo "OK: a short extra block is refused with a width message"
   echo "--- a draw with no interval keeps its TTFT claim and loses only the cycle claim ---"
   rows_header > "$ROWS"
   printf 'R1\t167410\tcounter\tn7\t67\t7\t660,375\t264.2\t312\t356\t13,000\t80\t59\t810\t4.9\t0\t97\t4.85\t0\t43.00\t1670\t1780\t93.1\t0.500\t0.500\t42.98\t7\tyes\t41.87\t33.9\t760.0\t5,340,298\t-\tabsent\tabsent\tabsent\tok\thist[7:60]\tgen=760 cycleC=41.87\tint=- reason=below-floor span=8.0s calls=640\n' >> "$ROWS"
@@ -1483,6 +1502,37 @@ if [[ ${1:-} == --salt-check ]]; then
   OUT=$(mktemp -d); STATUS=$OUT/STATUS.log
   SALT_DIR=${SALT_DIR:-$V/logs} salt_audit check "${@:2}" && echo "SALTS CLEAN" || echo "SALTS BUSY"
   rm -rf "$OUT"; exit $?
+fi
+
+# reindex_rows <dir>: rebuild the residency, plateau and interval columns of a
+# rows.tsv from the per-boot series beside it. Those three columns are pure
+# functions of the CSV, so a table whose columns were misaligned by an emit bug can
+# be repaired from the archived series instead of being re-measured on the box.
+reindex_rows() {
+  local dir=$1 rows tmp
+  rows=$dir/rows.tsv
+  tmp=$dir/rows.fixed.tsv
+  local label salt conc csv
+  awk -F'\t' 'NR == 1 { print; exit }' "$rows" > "$tmp"
+  while IFS=$'\t' read -r label salt _mode shape _fill conc rest; do
+    [[ $label == label ]] && continue
+    csv=$dir/pool-$label-$salt.csv
+    [[ -f $csv ]] || { st REINDEX-SKIP 1 "no series for $label-$salt"; continue; }
+    if [[ $shape == c1 ]]; then conc=1; elif [[ $shape == n7 ]]; then conc=7; fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$label" "$salt" "$_mode" "$shape" "$_fill" "$conc" \
+      $(awk -F'\t' -v l="$label" 'NR > 1 && $1 == l { for (i = 7; i <= 20; i++) printf "%s ", $i }' "$rows") \
+      $(awk -F'\t' -v l="$label" 'NR > 1 && $1 == l { for (i = 21; i <= 37; i++) printf "%s ", $i }' "$rows") \
+      "$(residency "$csv" "$conc")" "$(plateau_read "$csv" "$conc" 1)" "$(integrate_cycle "$csv" "$conc")" >> "$tmp"
+  done < "$rows"
+  printf '%s' "$(awk -F'\t' 'NR > 1 { print NF }' "$tmp" | sort -u | tr '\n' ' ')" > "$dir/.reindex-widths"
+  st REINDEX 0 "wrote $tmp widths=[$(cat "$dir/.reindex-widths")] rows=$(( $(wc -l < "$tmp") - 1 ))"
+}
+
+if [[ ${1:-} == --reindex ]]; then
+  OUT=${2:-.}; STATUS=$OUT/STATUS-reindex.log; ROWS=$OUT/rows.tsv
+  reindex_rows "$OUT"
+  exit 0
 fi
 
 if [[ ${1:-} == --selftest ]]; then
