@@ -44,6 +44,18 @@ Production: vLLM Qwen3.8-Flash-Next-FP8, 1M ctx, PP=4/TP=1/MTP-4 on 4x CMP 170HX
   `systemctl --user daemon-reload`; REMOVE the drop-in + reload before any restore
   deploy, or the restored boot carries experiment flags.
 
+## Second stack and the switcher
+The box also carries dsv41 (DeepSeek-V4.1-Flash, unit `dsv41.service`, CLI
+`~/stacks/dsv41/bin/dsv41`). Both units are disabled at boot, both bind :8000,
+and both want all four GPUs, so exactly one stack runs at a time. Switch with
+`stack-switch qwen38|dsv41` (`~/stacks/dsv41/bin/stack-switch`, symlink in
+`~/.local/bin`): it stops the active stack through its CLI, waits for every GPU
+to read under 4000 MiB used (120 s budget), starts the target, polls health up
+to 1800 s, and on failure stops the target and restores the previous stack.
+`stack-switch --status` prints both units, the served model, and the active
+stack. `~/stacks/README.md` is the one-page reference. Naming rule: `fn` means
+Flash Next and belongs only to qwen3.8. qwen38-fn's CLI and unit are unchanged.
+
 ## Boot verification after every restart
 Scope to after the last banner in `current.log`. Check: version banner matches the
 deployed tree (`devNNN+g<sha>`; note `_version.py` only updates on a WHEEL install -
@@ -56,6 +68,9 @@ unchanged on rollback).
 
 ## THE RULE (why agents die here)
 This endpoint serves the reasoning of every agent working on it. Consequences:
+A stack switch stops this endpoint for 5 to 10 minutes, so run `stack-switch`
+from a detached box-side script (ssh-detached-run), never from a session that
+must continue.
 1. Never stop the server outside `qwen38-fn`, and never from a session that must
    continue afterwards: run state-changing operations via
    `/home/gab/.local/share/toolsmith/tools/bin/ssh-detached-run` (fire + wait by
