@@ -19,7 +19,9 @@ prefill measured on this box; that setting awaits its cert battery.
 - PCIe is the limit. Gen2, GPU1 at x16, GPU0/2/3 at x4, and `nvidia-smi topo -m`
   puts every pair at NODE distance. A ring is only as wide as its narrowest
   card, so budget about 2 GB/s between any two GPUs, not 8. NCCL needs
-  `NCCL_P2P_LEVEL=SYS` to use peer DMA here at all.
+  `NCCL_P2P_LEVEL=SYS` to use peer DMA here at all. At base 70d00f8b31 the PP
+  transport probe attempts copy engines first and declines here because the
+  GPUs are not all directly connected, so the boot logs NCCL.
 - Checkpoint: [`Qwen/Qwen3.8-Flash-Next-FP8`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)
   (official FP8). The serve script pulls this tag by default. Override with
   `MODEL=/local/path`.

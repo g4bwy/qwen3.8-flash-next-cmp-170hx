@@ -230,7 +230,7 @@ exec vllm serve "${MODEL:-Qwen/Qwen3.8-Flash-Next-FP8}" \
     --engram-config '{"cpu_offload": true}' \
     --moe-backend humming \
     --enable-prefix-caching \
-    --prefix-cache-retention-interval 12928 \
+    --prefix-cache-retention-interval 0 \
     --block-size 1616 \
     --prefix-match-unit 16 \
     --kv-cache-dtype fp8 \

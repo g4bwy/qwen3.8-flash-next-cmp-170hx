@@ -6033,3 +6033,13 @@ acceptance, leaving n=2, and needs one clean repeat. Production unchanged: `bb19
 - PP transport. 3aeab94e31 (#70919) makes VLLM_PP_TRANSPORT default to auto, which attempts the copy engines first (vllm/distributed/pp_transport/__init__.py 220-272), logging `PP transport: copy engines (broadcasts: ...)` when they are usable and `PP transport: NCCL (%s)` only on fallback. The old hard gate on the NCCL literal is dead. Read which line prints on a probe boot, then decide whether to pin nccl. No transport line is added to serve in this commit.
 - IKD. c1c04896c1 (#71748) rejects indexer_kv_dtype fp8 below SM89 in vllm/models/qwen4_exp/nvidia/qsa_indexer.py 171-177, so the opt-in IKD=fp8 lab A/B in serve-4x-1m.sh raises on this SM80 box. The default path resolves bf16 and is unaffected.
 - Kernel rename. #68505 renamed ScaledMMLinearKernel to Fp8LinearKernel and Int8ScaledMMLinearKernel to Int8LinearKernel and split the directory into fp8/ and int8/, but kept the ops the dense W8A8 patch uses: cutlass_scaled_mm at vllm/_custom_ops.py:824 and scaled_int8_quant at 1949, both exported by the wheel. The int8 path needs no change. f10d8e4c45 (#71999) passes quant_config into the MTP lm_head at vllm/models/qwen4_exp/nvidia/mtp.py 464-469. Patch 6 overrides quant_method after construction, so it still applies clean.
+
+### qwen38-pp probe boot on 70d00f8b31 (2026-12-09)
+
+- The rebased chain was probe booted on the box. Deploy `qwen38-fn deploy qwen38-pp-70d00f8b31 --wheel 70d00f8b312e253093c9dfde9c6d8d389e97b462 --timeout 900` is healthy after 340 s, EXIT 0, no rollback.
+- Tree tip 903fcbeada04e991856f431ace9fb07a3f5f2719, tree 09433612f08879ed5a1a86e82fe1cfaceac7b49c, banner 0.35.0rc1.dev585+g903fcbead.
+- Boot gates green: max_num_batched_tokens 9728, attention block size 3232 on all four workers, kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232), MTP-4 speculative config, zero ERROR lines, health 200, /v1/models serves qwen3.8-flash-next-fp8 at 1,000,000 context.
+- `--prefix-cache-retention-interval 0` boots clean at this base. No ValueError.
+- GPU KV cache size 5,107,462 tokens. The dev95 record is 5,340,298, so this boot is 4.4 % below it. This is one probe boot, not a measured comparison.
+- PP transport line, verbatim: `PP transport: NCCL (PP copy engines are not usable: RuntimeError('PP GPUs are not all directly connected'))`. The auto default declines copy engines on this box and the existing NCCL boot gate still holds with no new serve line.
+- Not yet run: the certification battery, prefix-reuse measurement under retention 0, and the accept-window tau check.
