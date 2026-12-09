@@ -6043,3 +6043,18 @@ acceptance, leaving n=2, and needs one clean repeat. Production unchanged: `bb19
 - GPU KV cache size 5,107,462 tokens. The dev95 record is 5,340,298, so this boot is 4.4 % below it. This is one probe boot, not a measured comparison.
 - PP transport line, verbatim: `PP transport: NCCL (PP copy engines are not usable: RuntimeError('PP GPUs are not all directly connected'))`. The auto default declines copy engines on this box and the existing NCCL boot gate still holds with no new serve line.
 - Not yet run: the certification battery, prefix-reuse measurement under retention 0, and the accept-window tau check.
+
+### Prefix reuse A/B, retention 0 on 70d00f8b31 against 12928 on 631cab71e6 (2026-12-09)
+
+- Setup: the same four probes on two trees, all on 2026-12-09, each probe wrapped in the in-call idle gate with zero preemptions.
+- Newer tree, base 70d00f8b31, chain tip 903fcbeada, `--prefix-cache-retention-interval 0`: identical resend recomputed 16 tokens at 16k and 16 tokens at 64k, appended-two-characters 17 and 17, hit 99.9 and 100 percent.
+- Newer tree grown turns at about 64k: 3029, 2870 and 2883 tokens all resuming from cached 61408, plus one sample at 13 tokens resuming from cached 64304.
+- Newer tree needles 9 of 9 clean. Four sessions: cold 83,042 recomputed, warm 34, no foreign needle.
+- Certified baseline tree, base 631cab71e6, tip bb199515da, retention 12928, measured the same day after a restore deploy that came up healthy in 260 s with 0 ERROR: identical resend 16 and 16, appended 17 and 17, same hit percentages.
+- Baseline grown turns: 2870, 2917 and 2948 resuming from cached 61408, plus one sample at 13 tokens resuming from cached 64304.
+- Baseline needles 24 of 24 rows clean across two runs, four sessions cold 83,020 warm 28, no foreign needle.
+- Arithmetic: four grown samples per side, newer 8795 against baseline 8748, a difference of 47 tokens over four turns, 11.75 per turn. On the three like-for-like samples that resumed from cached 61408 the gap is 47 tokens over three turns, 15.67 per turn. Both differences are inside the spread of the samples themselves.
+- Conclusion 1: the grown-turn cost of about 2,900 tokens is not caused by retention 0 and not caused by the new base. Both settings and both trees show three of four grown turns resuming one scheduler block below the prompt end and one of four resuming at it.
+- Conclusion 2: the decision to move this lane to retention 0 at base 70d00f8b31 carries no measured prefix-reuse cost on the append-only session shape these probes model.
+- Open item, not an explanation: the earlier note in this repo that a grown turn recomputes about 20 tokens, and the record of 13 to 14 tokens on dev95, are not reproducible with these probes. Both trees produce them as the minority case. The likely reason is probe shape: both probes send max_tokens 1, so they never exercise a long decode turn, which is what moves the decode resume boundary. This stays open.
+- Mid-prompt divergence, where a later request shares only the head of an earlier prompt, remains unmeasured on both sides.

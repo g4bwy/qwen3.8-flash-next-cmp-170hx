@@ -251,9 +251,10 @@ lengths, after the flag:
   hashing, not allocation. Decode was unchanged in that grid (single stream
   165.6-165.8 tok/s).
 - A grown turn resumes from the previous turn's end junction while that snapshot
-  survives pool pressure. It recomputes about 20 tokens. When it does not survive,
-  the turn falls back to a coarser stored snapshot, about 3,100 tokens, or 0.3 s.
-  The worst case is far below the 8,001-token cost of the retention-only fix.
+  survives pool pressure. With these probes three of four grown turns recompute one
+  scheduler block, about 2,900 tokens or 0.21 s at the lane's prefill rate, and one
+  of four recomputes 13 tokens. This holds at retention 12928 on the older base and
+  at retention 0 on the newer base.
 - The fork also pairs the flag with dense per-block retention for its LMCache
   tier. That pairing is unmeasured here, and the flag works without it.
 - Chunk size is still not the reuse lever. `--max-num-batched-tokens 9600` moved no reuse
