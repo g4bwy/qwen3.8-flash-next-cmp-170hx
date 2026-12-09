@@ -17,9 +17,9 @@
 # stop landing on that block. Pass --max-num-batched-tokens 9728 (appended
 # args win over the defaults here) and every dtype chunks at 9696 aligned
 # rows: fp8 lands at 62.7 s against bf16's 64.0, the fastest prefill measured
-# on this box (results.md, 2026-10-26). The scripts keep the shipped default
-# until the cert battery clears: concurrency cells and preemption replay at
-# fatter chunks are unmeasured. Unrelated to all of this, patch 5's int8
+# on this box (results.md, 2026-10-26). The cert battery cleared on
+# 2026-12-09 on the shipped tree. The 9728 budget is appended by the
+# container launcher, not set here. Unrelated to all of this, patch 5's int8
 # activation hop moves about 12 s at either KV dtype, the two levers are
 # orthogonal, the hop's gain is already banked here.
 # A Mamba align-mode preemption still replays its whole prompt (~2 min), watch the
