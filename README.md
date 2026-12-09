@@ -8,7 +8,7 @@ Shipped-lane numbers are in [Throughput](#throughput). At the shipped chunk
 budget: cold 1M prefill 85.5 s TTFT, 11.6k tok/s, and 209-212 tok/s
 sustained single-stream decode at MTP-4 on fp8 KV, 2026-10-25.
 The same boot with `--max-num-batched-tokens 9728` runs 62.7 s, the fastest
-prefill measured on this box; that setting awaits its cert battery.
+prefill measured on this box, and the shipped lane runs at that budget.
 
 - Box: 4x NVIDIA CMP 170HX (GA100, unlocked to 64 GB and 74 SM), one NUMA node,
   PLE n-gram table pinned in host RAM (upstream `disk_offload` can serve it
@@ -121,8 +121,8 @@ One service script, the shipped state:
 ```
 
 4x cards, PP=4, partition `13,12,12,11`, 1,000,000 context at static YaRN 4.0,
-MTP-4 draft depth, KV pool 4,858,695 = 4.86x one full request on fp8 KV, four
-full 1M residents (dev740, 2026-11-19). Prefix it with `PROF=1` to
+MTP-4 draft depth, KV pool 5,107,462 = 5.11x one full request on fp8 KV, five
+full 1M residents. Prefix it with `PROF=1` to
 arm the capped torch profiler for step-anatomy runs (benchmark/phase_probe.py).
 Retired configs are in [archive/](archive/README.md): the 3-card set, the
 262k and 512k lanes, and the rejected TP=4+EP trial, each with its tables.
@@ -338,7 +338,8 @@ reading any two rows as a comparison.
 | same budget, `--kv-cache-dtype auto`, same salts | 63.9-64.1 s | 15.4k | 212-219, win avg 204-207 | not run |
 | SHIP (2026-11-29 to 2026-12-03; container re-cert 2026-12-02 after the launcher lost and regained the appended 9728 flag): dev354+g1f79da8d6 certified (container build ef61e14032, same tree): base 1687c2e0aa, 9 patches, block pin armed (patch 9, `VLLM_MAMBA_CHECKPOINT_BLOCK_PIN=1` via serve, BLOCKPIN=0 opts out), Python frontend, 9728, retention 12928 on the 3232 scheduler grid (12928 is legal on both grids: with the pin the block is 3232, without it #65186's GDN prefill checkpoint grid LCMs the mamba page floor to 6464 in align mode with `--block-size` pinned, not the 2440ffc387 block-preference negotiation, which never runs with `--block-size`), pinned PLE, arms off, estimator + util 0.9453 (extensible OFF: VMM mapping cost ~10% decode), lattice default-on | 66.9 s (fastest logged), 3 cold cells | 13.7k cold, 14.7-14.8k n7 in-rate (lane best, new anchor) | cold sust median 208.1 (205-211, 211.2 single-draw best), acc 4.80, MATCH 100 x3 | n7 @660k: sust median ~815 (band 737-880, judge on >=2 draws), TTFT 261.6, match 95, in-rate 14.8k lane best; pool 5,340,298 (5.34x, five 1M residents); window 4.998 hardened-tool first run, race not recurring; container re-cert 2026-12-02: cold 13,611 / 67.5 s / sust 207, window 4.986, n7 sust 873+847 in band, pool 5,340,298, after the launcher lost and regained the appended 9728 flag |
 | same budget, lab int8 per-token-head KV, same salts | 65.5-65.8 s | 15.1k | 212 sust in clean cells, see dips note | not run |
-| = SHIP (live since 2026-12-03 in container `qwen38-fn` at http://10.0.3.245:8000; self-restart + auto-rollback proven same night): dev95+gbb199515d certified: base 631cab71e6 (+215, zero-conflict 9-patch apply, tip bb199515da, tree c76a5004b9), block pin armed, Python frontend, 9728, retention 12928 on the 3232 grid (groups literal re-verified under #65510/#70838, new wording `kv cache group sizes (...)` no colon), pinned PLE, int8 hop, MTP-4, estimator + util 0.9453, extensible OFF | 66.9 s | 13,725 cold, 14,910/16,926 n7 in-rate (band widened 14.7-16.9k) | sust 207, acc 4.90, MATCH 100, bg 0 | n7 sust 921+905 median 913 = NEW BAND 880-935; window 4.941 (4.978/4.946/4.899, QSA 94e09ea83c/44693d5111 shaved tau ~0.05, WATCH next cycle); pool 5,340,298; grown 13-14 tok recompute, healthy |
+| SHIP (2026-12-03 to 2026-12-09 in container `qwen38-fn` at http://10.0.3.245:8000; self-restart + auto-rollback proven same night): dev95+gbb199515d certified: base 631cab71e6 (+215, zero-conflict 9-patch apply, tip bb199515da, tree c76a5004b9), block pin armed, Python frontend, 9728, retention 12928 on the 3232 grid (groups literal re-verified under #65510/#70838, new wording `kv cache group sizes (...)` no colon), pinned PLE, int8 hop, MTP-4, estimator + util 0.9453, extensible OFF | 66.9 s | 13,725 cold, 14,910/16,926 n7 in-rate (band widened 14.7-16.9k) | sust 207, acc 4.90, MATCH 100, bg 0 | n7 sust 921+905 median 913 = NEW BAND 880-935; window 4.941 (4.978/4.946/4.899, QSA 94e09ea83c/44693d5111 shaved tau ~0.05, WATCH next cycle); pool 5,340,298; grown 13-14 tok recompute, healthy |
+| = SHIP (live since 2026-12-09 in container `qwen38-fn` at http://10.0.3.245:8000): dev585+g903fcbead certified: base 70d00f8b31 (+490, 9 patches, three import-context conflicts resolved, one forced call `torch.accelerator.current_device_index()`, tip 903fcbeada, tree 09433612f0), block pin armed, Python frontend, 9728, retention 0 (upstream a5777563e9 bans a positive interval for Mamba; prefix reuse measured equal to 12928 on the same day), match unit 16, pinned PLE, int8 hop, MTP-4, estimator + util 0.9453, extensible OFF, PP transport NCCL with copy engines declining because the GPUs are not all directly connected | 66.5-66.6 s cold, 3 valid draws (180911, 180912 and fresh 181301) | 11,406-11,422 tok/s (wall divisor) †, about 1.7 % above the 631cab controls | sust 215-217, acc win 4.92-4.96, MATCH 100, bg 0, window MEAN 4.995 n=3, battery 18/18 x2, needles 9/9 | n7 807-865 sust, in-rate 13,329-13,477, TTFT 261.6-261.8, match 86-100, derived cycle 43.5 ms against the certified control median 44.0 ms at matched tokens per cycle, so unchanged; pool 5,107,462 (5.11x, five 1M residents, -4.4 % against the dev95 reading of 5,340,298, identical on two boots); one cold draw at salt 180910 read acc win 3.02 and its repeat 4.72, recorded content lottery on that salt; not covered: G7 flip and KL floors, mid-prompt divergence, long-decode session shape |
 
 - The sustained figure is a 1.5 s peak that typically lands in the wind-down
   of the run. Compare grids on wall or out tok/s. Full grids, repeat runs and
@@ -386,8 +387,8 @@ reading any two rows as a comparison.
   silicon. The step anatomy (results.md, 2026-10-13) puts 66% of step time in
   GEMM traffic at the measured 580-790 GB/s solo band and the rest in
   per-layer state machinery and glue. The visible NCCL time is structural PP
-  bubble that only concurrency reclaims. What remains: batch residency (four
-  full streams fit at 1M on the dev740 pool, 4,858,695 = 4.86x), fewer bytes,
+  bubble that only concurrency reclaims. What remains: batch residency (five
+  full streams fit at 1M on the shipped pool, 5,107,462 = 5.11x), fewer bytes,
   or a different checkpoint.
 - MTP acceptance: 4.75-4.9 mean length at MTP-4 on pinned salt, 3.7-4.0 at
   MTP-3, stable to full 1M depth. Acceptance that decays with depth means
