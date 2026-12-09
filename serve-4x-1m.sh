@@ -233,6 +233,7 @@ exec vllm serve "${MODEL:-Qwen/Qwen3.8-Flash-Next-FP8}" \
     --prefix-cache-retention-interval 0 \
     --block-size 1616 \
     --prefix-match-unit 16 \
+    --enable-prompt-tokens-details \
     --kv-cache-dtype fp8 \
     --max-model-len 1000000 \
     --hf-overrides '{"text_config":{"max_position_embeddings":1000000,"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":262144}}}' \
