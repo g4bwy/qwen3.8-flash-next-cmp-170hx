@@ -213,9 +213,10 @@ models, so the 12,928 this lane shipped raises at boot. `0`, the CLI
 default and what serve sets now, keeps the semantic checkpoints, the replay
 boundary and the cross-request shared-prefix junction, plus the latest
 decode resume state. `None` means dense per-block caching, which the
-validator accepts and the CLI cannot express. Reuse under `0` is unmeasured
-on this lane. If the grown-turn numbers regress, the fallback is to revert
-a5777563e9, which spans 12 files. The grid below ran on
+validator accepts and the CLI cannot express. Reuse under `0` was measured on
+this lane on 2026-12-09 and equals 12,928 (results.md, Prefix reuse A/B). If
+the grown-turn numbers regress, the fallback is to revert a5777563e9, which
+spans 12 files. The grid below ran on
 16,000 with the MTP-3 block of 1,600, before the match unit existed, sending
 a 120,000-token prompt and then the same prompt plus two characters on the
 4-card 1M lane:
@@ -263,7 +264,8 @@ lengths, after the flag:
   KV doubles the attention group block from 1616 to 3232 tokens, at the default 2048
   budget the chunk ends stop landing on that block, and 9728 (9696-row chunks, aligned
   for every dtype) takes 27% off cold 1M TTFT on fp8. The cert battery (concurrency,
-  preemption replay at fatter chunks) is outstanding, so the scripts do not set it yet.
+  preemption replay at fatter chunks) ran on the 2026-12-09 cert, and serve sets
+  that budget.
 - `enable_mamba_shared_prefix_checkpoint` stays off and unmeasured. The flag now
   satisfies its stated prefix-unit precondition.
 

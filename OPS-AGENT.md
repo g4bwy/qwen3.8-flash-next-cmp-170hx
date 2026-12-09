@@ -33,7 +33,8 @@ Production: vLLM Qwen3.8-Flash-Next-FP8, 1M ctx, PP=4/TP=1/MTP-4 on 4x CMP 170HX
   `last_good`. Boot is 180-300 s; use `--timeout 900`.
 - **Promotion trap**: any healthy deploy OVERWRITES `last_good`. To return to a
   previous state, `deploy <old-sha>` - never `rollback` (that re-deploys whatever is
-  `last_good` now). Capture `cat state/last_good` before campaigns.
+  `last_good` now). Capture `cat state/last_good` before campaigns. Restore path to
+  the previous ship: `qwen38-fn deploy bb199515da --wheel 631cab71e6`.
 - Boot policy (owner decision 2026-12-03): the unit is DISABLED at container boot on
   purpose. After a server reboot the stack stays DOWN until the owner starts it.
   Never `systemctl --user enable`.
@@ -62,7 +63,8 @@ deployed tree (`devNNN+g<sha>`; note `_version.py` only updates on a WHEEL insta
 pure-python deploys keep the old banner, so trust the deploy log `HEAD/tree` lines
 for provenance); `max_num_batched_tokens': 9728`; `Setting attention block size to
 3232`; `kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)` (no colon after
-'sizes' on dev95+); `GPU KV cache size: 5,340,298` (±boot variance);
+'sizes' on dev95+); `GPU KV cache size: 5,107,462` (printed identically on two
+boots of the current tree; 5,340,298 was the previous ship);
 `speculative_config` matches intent; ERROR count 0; `state/last_good` updated (or
 unchanged on rollback).
 
@@ -87,6 +89,12 @@ must continue.
    waiting==0 held in-call; snapshots counters + bootmark; `BOOTMARK-SAME=no` means
    the endpoint restarted under you: kill the battery), fresh salts (never reuse,
    keep bases >100 above the 24 h max), bg must read 0 in every recorded cell.
+   Same-boot salt spacing rule: cells of one family on one boot need salts at least
+   100 apart, because bench.py stream seeds span about 100 - an adjacent salt reads
+   warm (TTFT near 13 s, in-rate above 20,000) and carries no cold claim.
+   accept_window read rule: a run at a salt whose prompt has not been warmed loses
+   trials to the snap-missing race and can print n=1 or no MEAN at all; only a run
+   that returns n=3 is a read.
    n7 sustained rule (0004 session 1): `--decode 1024` gives an 8-15 s all-decode
    plateau and `sust agg` (best-three 0.5 s samples) drifts ~10% between identical
    controls - use `--decode 4096` for n7 timing cells, or judge on `win avg` /
@@ -137,9 +145,20 @@ must continue.
 - Local `[python3] <defunct>` zombies under searx (pid 213 tree) are unrelated
   plumbing noise; do not chase them for stack incidents.
 
-## Numbers of record (dev95 cert, docs e3637a8 era)
-Cold 988k: in-rate 13,441-13,725, TTFT 66.9-67.7 s, sust 205-211, tau >=4.6, match
-lottery band, preempts 0. n7: sust band 880-935 (2-draw median), in-rate 14.7-16.9k.
-Window >=4.90 (watch: dev95 reads 4.94). Pool 5,340,298. Power: 200 W hard contract
+## Numbers of record (dev585+g903fcbead cert, 2026-12-09, tree 09433612f0)
+Cold 988k (fills 100, conc 1, decode 4096, cooldown 60, warmup): TTFT 66.5-66.6 s,
+in-rate 11,406-11,422 on the wall divisor, sust 215-217, acc win 4.92-4.96, match
+100, bg 0, preempts 0. Window MEAN 4.995 over 3 trials, floor 4.90. Tool-call
+battery prints 18 cases over nine families, 18 of 18 twice (27 of 27 is a superseded
+battery revision). Needles 9 of 9; grown turns recompute 13-18 tokens on an
+unpressured pool. n7 (fills 67, conc 7, decode 4096): sust 807-865 and in-rate
+13,329-13,477, TTFT 261.6-261.8, and those columns are lottery dominated, so they
+are reporting only. The old bands 880-935 sustained and 14.7-16.9k in-rate rest on
+two draws with no qualifying plateau window and are not gates. Judge n7 on plateau
+cycle ms at matched tokens per cycle: the certified controls on the previous tree
+read 42.3-46.8 ms at 34.1-34.9 tokens per cycle with sust 784-880, and this tree
+derives 43.5 against their median 44.0, so unchanged. Pool 5,107,462. PP transport
+still logs `PP transport: NCCL` (copy engines decline: GPUs not all directly
+connected). Power: 200 W hard contract
 (SwPowerCap + SM ~1215-1305 MHz under load is NORMAL; never chase clocks for prefill
 variance - it cost a whole evening chasing nothing once).
