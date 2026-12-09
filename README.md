@@ -30,7 +30,7 @@ prefill measured on this box; that setting awaits its cert battery.
   TTFT and 7.7 % of prefill rate, and buys 4.3 % more KV pool that the
   five-resident cell showed does not convert. The old +6 % and +20 % pair mixed
   depth with quantization, at the same depth the 2026-10-12 edge was +2 to +6 %.
-- Base commit: `631cab71e6b0dea9db5ca3eff66b78c8c87881b3` (vllm-project/vllm main, 2026-12-02; newest main with a published cu132 wheel, `0.35.0rc1.dev86+g631cab71e`).
+- Base commit: `70d00f8b312e253093c9dfde9c6d8d389e97b462` (vllm-project/vllm main, 2026-12-08; newest main with a published cu132 wheel, `0.35.0rc1.dev576+g70d00f8b3`).
 - 9 patches, all ours. The ninth is the mamba checkpoint-grid block pin
   (`VLLM_MAMBA_CHECKPOINT_BLOCK_PIN=1`, default via serve): it declines
   #65186's 64-token GDN grid so the scheduler LCM stays 3232 and grown
@@ -40,9 +40,9 @@ prefill measured on this box; that setting awaits its cert battery.
   backend); the mmap row-read speedup can be re-homed onto it if the file
   path is ever revived. After
   applying them, `git rev-parse HEAD^{tree}` must print
-  `c76a5004b934ce65f77c42d2b7506f3047f755ca`. If it does not, you applied
+  `09433612f08879ed5a1a86e82fe1cfaceac7b49c`. If it does not, you applied
   something else or onto something else.
-- The base pins `humming-kernels[cu13]` to 0.1.19 (0.1.12 fails the
+- The base pins `humming-kernels[cu13]` to 0.1.20 (0.1.12 fails the
   `vllm/utils/humming.py` imports). The editable precompiled install
   upgrades it with the wheel; check `pip show humming-kernels` on fender.
 - The series' first three patches (drafter last-rank branch, PP+PLE ban lift,
@@ -56,13 +56,13 @@ prefill measured on this box; that setting awaits its cert battery.
 ```bash
 git clone https://github.com/vllm-project/vllm
 cd vllm
-git checkout 631cab71e6b0dea9db5ca3eff66b78c8c87881b3
+git checkout 70d00f8b312e253093c9dfde9c6d8d389e97b462
 git am --keep-non-patch /path/to/patchset-qwen38-pp/patches/00*.patch
-git rev-parse 'HEAD^{tree}'   # c76a5004b934ce65f77c42d2b7506f3047f755ca
+git rev-parse 'HEAD^{tree}'   # 09433612f08879ed5a1a86e82fe1cfaceac7b49c
 ```
 
 To redo after editing a patch: `git am --abort` (or `git reset --hard
-631cab71e6b0dea9db5ca3eff66b78c8c87881b3`), then re-run the `git am`.
+70d00f8b312e253093c9dfde9c6d8d389e97b462`), then re-run the `git am`.
 
 ## Build
 
@@ -72,7 +72,7 @@ Python 3.12, `uv` on PATH ([install](https://docs.astral.sh/uv/)).
 uv venv --python 3.12
 source .venv/bin/activate
 VLLM_USE_PRECOMPILED=1 \
-VLLM_PRECOMPILED_WHEEL_COMMIT=631cab71e6b0dea9db5ca3eff66b78c8c87881b3 \
+VLLM_PRECOMPILED_WHEEL_COMMIT=70d00f8b312e253093c9dfde9c6d8d389e97b462 \
 VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
   uv pip install -e . --torch-backend=auto
 ```
@@ -85,7 +85,7 @@ that commit must satisfy two rules:
    `https://wheels.vllm.ai/<sha>/cu132/vllm/metadata.json` and stops on 404.
    Wheel CI lags main by hours, so walk down from the tip and take the newest
    commit that answers 200. The wheel for this base:
-   `0.35.0rc1.dev86+g631cab71e`, cp38-abi3, x86_64 and aarch64. Match the
+   `0.35.0rc1.dev576+g70d00f8b3`, cp38-abi3, x86_64 and aarch64. Match the
    `+g<sha>` tail to your base. Ignore the leading number, which only tracks
    upstream packaging. Commits before 2026-11-10 have only cu130 and later
    ones only cu132, there is no root-variant fallback, and the variant
@@ -133,18 +133,22 @@ The script sets:
   the series' own gather pair was retired for it on 2026-11-02.
 - Prefix caching with `--enable-prefix-caching` (the old
   `--mamba-cache-mode align` is dropped, removed upstream 11-23),
-  `--prefix-cache-retention-interval 12928` and `--prefix-match-unit 16`
+  `--prefix-cache-retention-interval 0` and `--prefix-match-unit 16`
   (re-anchored 11-19 for the 6464 grid; patch 9's pin restores 3232 from
   11-20). The scheduler block is the LCM of the KV-group kernel block
   sizes: with the pin armed (default) the scheduler block is 3232, without
   it #65186's grid LCMs it to 6464 (6464 since base db8e4658ed, 3232 on
-  earlier bases), and the retention interval must be a multiple of it.
-  Retention stays 12928, legal on both grids. The 6464 comes from the GDN
+  earlier bases). The 6464 comes from the GDN
   prefill checkpoint grid that #65186 (29c6cfc457) gave the Triton GDN
   path. That grid is LCM'd with the mamba page floor (3232) in align mode
   with the block size pinned; the pin declines it. It is not the
   2440ffc387 backend-preference negotiation. That phase does not run when
-  `--block-size` is set. The match unit drops the hit floor from 1,600 to
+  `--block-size` is set. The pin now sets the decode resume rounding and
+  the prefill checkpoint candidate. It no longer decides whether a retention
+  interval is legal, because a5777563e9 (#72081) deleted the periodic
+  retention tier and bans a positive interval for Mamba and hybrid-Mamba
+  models. 12928 cannot boot at this base, so serve sets 0, which is the CLI
+  default. The match unit drops the hit floor from 1,600 to
   32 tokens. See Prefix caching.
 - NCCL IB off (single node, no fabric). NCCL P2P stays off: peer DMA cost 2
   to 3% of prefill with decode unchanged, so the shipped path is host-staged.
@@ -162,6 +166,10 @@ The script sets:
   scored as W8A8 int8 via CUTLASS ... of 151 layers` and `MTP draft head
   scores as W8A8 int8 via CUTLASS`; absence of the first line is how
   a safe boot announces itself.
+- `IKD=fp8` (the lab QSA index-cache A/B, `--attention-config
+  '{"indexer_kv_dtype":"fp8"}'`) needs SM89 or newer at this base, since
+  c1c04896c1 (#71748) rejects it below that, and these cards are SM80. The
+  shipped path leaves `IKD` unset and resolves bf16, which is unaffected.
 
 Startup checks for the YaRN lane:
 
@@ -190,16 +198,22 @@ proof: `MTP drafter scores a 40000-token draft vocabulary`.
 
 This model mixes linear and full attention, so vLLM runs the Mamba cache in `align`
 mode: a later request resumes from a retained state snapshot. Two independent knobs
-control reuse. `--prefix-cache-retention-interval` sets how often
-states are stored. `--prefix-match-unit` sets the token boundaries a hit can land
+control reuse. `--prefix-cache-retention-interval` decides which state
+snapshots are stored. `--prefix-match-unit` sets the token boundaries a hit can land
 on. Both defaults suit other models, not this one.
 
 ### Retention
 
-The interval defaults to `0`, which keeps almost nothing. A
-growing session then re-prefills most of its history each turn. The serve
-script sets 12,928, a multiple of the scheduler LCM (3,232 with the pin
-armed, 6,464 without). The grid below ran on
+At this base the interval takes `0` or `None` for this model and nothing
+else. a5777563e9 (#72081) deleted the periodic tier that stored a snapshot
+every N tokens and bans a positive interval for Mamba and hybrid-Mamba
+models, so the 12,928 this lane shipped raises at boot. `0`, the CLI
+default and what serve sets now, keeps the semantic checkpoints, the replay
+boundary and the cross-request shared-prefix junction, plus the latest
+decode resume state. `None` means dense per-block caching, which the
+validator accepts and the CLI cannot express. Reuse under `0` is unmeasured
+on this lane. If the grown-turn numbers regress, the fallback is to revert
+a5777563e9, which spans 12 files. The grid below ran on
 16,000 with the MTP-3 block of 1,600, before the match unit existed, sending
 a 120,000-token prompt and then the same prompt plus two characters on the
 4-card 1M lane:

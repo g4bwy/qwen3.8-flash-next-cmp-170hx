@@ -1,4 +1,4 @@
-From c1c53d20094fa886e249cbc144583978795e0f08 Mon Sep 17 00:00:00 2001
+From 37a9583e9f5841e97fa606ee3cf2613c07a7f456 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Mon, 5 Oct 2026 10:24:14 +0200
 Subject: [PATCH 2/9] [Perf][Qwen4Exp] Vocab-truncated MTP draft head
@@ -30,9 +30,9 @@ syv-ai/HyperQwen's qwen3_5-mtp-draft-vocab patch, adapted to the
 qwen4_exp MTP module. Opt out by deleting the two files.
 ---
  .../models/qwen4_exp/test_mtp_draft_vocab.py  | 29 ++++++++
- vllm/models/qwen4_exp/nvidia/mtp.py           | 69 +++++++++++++++++++
+ vllm/models/qwen4_exp/nvidia/mtp.py           | 71 +++++++++++++++++++
  .../target_dependent_ar/speculator.py         |  7 ++
- 3 files changed, 105 insertions(+)
+ 3 files changed, 107 insertions(+)
  create mode 100644 tests/models/qwen4_exp/test_mtp_draft_vocab.py
 
 diff --git a/tests/models/qwen4_exp/test_mtp_draft_vocab.py b/tests/models/qwen4_exp/test_mtp_draft_vocab.py
@@ -71,7 +71,7 @@ index 0000000000..dddb7c8f81
 +    assert _remap_mtp_weight_name("mtp.draft_lm_head.weight") == "draft_lm_head.weight"
 +    assert _remap_mtp_weight_name("mtp.shared_head.head.weight") == "lm_head.weight"
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index 6c5026b0ae..e7b78202b1 100644
+index 1efb3c131b..1a2ae8987d 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -13,6 +13,7 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
@@ -123,7 +123,7 @@ index 6c5026b0ae..e7b78202b1 100644
      if name.startswith("mtp.shared_head.head."):
          return name.replace("mtp.shared_head.head.", "lm_head.", 1)
      if name.startswith("model.shared_head.head."):
-@@ -431,6 +452,39 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -458,6 +479,41 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
              prefix=maybe_prefix(prefix, "mtp"),
          )
  
@@ -144,7 +144,9 @@ index 6c5026b0ae..e7b78202b1 100644
 +            if torch.cuda.is_available():
 +                # register_buffer ignores the loader device context, and a
 +                # CPU->GPU copy is illegal inside CUDA graph capture.
-+                ids = ids.to(torch.device(f"cuda:{torch.cuda.current_device()}"))
++                ids = ids.to(
++                    torch.device(f"cuda:{torch.accelerator.current_device_index()}")
++                )
 +            self.register_buffer("draft_vocab_ids", ids, persistent=False)
 +            self.draft_lm_head = ParallelLMHead(
 +                int(ids.numel()),
@@ -163,7 +165,7 @@ index 6c5026b0ae..e7b78202b1 100644
          if config.tie_word_embeddings:
              self.lm_head = self.model.embed_tokens
          else:
-@@ -471,11 +525,26 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -499,11 +555,26 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
      def compute_logits(
          self, hidden_states: torch.Tensor, spec_step_idx: int = 0
      ) -> torch.Tensor | None:
@@ -191,7 +193,7 @@ index 6c5026b0ae..e7b78202b1 100644
                  if remapped_name is not None:
                      yield remapped_name, weight
 diff --git a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py b/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
-index b409f79a0a..c39058531a 100644
+index a27a859284..dbbe3ac1cc 100644
 --- a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
 @@ -225,6 +225,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):

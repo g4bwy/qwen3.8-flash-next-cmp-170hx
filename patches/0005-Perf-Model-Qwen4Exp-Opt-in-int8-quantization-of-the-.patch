@@ -1,4 +1,4 @@
-From 6c0154e8d10c22cddfec480c09194128b1e7dc4f Mon Sep 17 00:00:00 2001
+From 02dc87e0908f442e0b9fdc7b580cb4a89cd28bff Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 16 Oct 2026 11:21:02 +0200
 Subject: [PATCH 5/9] [Perf][Model][Qwen4Exp] Opt-in int8 quantization of the
@@ -92,10 +92,10 @@ index 0000000000..9ea255101b
 +        "and breaks profile_run under VLLM_QWEN4EXP_PP_INT8_HOP"
 +    )
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 305249da6a..0acb3c069b 100644
+index 10004421f5..fe61bd23c7 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -129,6 +129,7 @@ if TYPE_CHECKING:
+@@ -134,6 +134,7 @@ if TYPE_CHECKING:
      VLLM_USE_TRITON_AWQ: bool = False
      VLLM_FASTSAFETENSORS_QUEUE_SIZE: int = 0
      VLLM_SAFETENSORS_DROP_CACHE: bool = False
@@ -103,7 +103,7 @@ index 305249da6a..0acb3c069b 100644
      VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
      VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
      VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
-@@ -1174,6 +1175,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1197,6 +1198,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_SAFETENSORS_DROP_CACHE": lambda: (
          os.getenv("VLLM_SAFETENSORS_DROP_CACHE", "0").lower() in ("1", "true")
      ),
@@ -114,7 +114,7 @@ index 305249da6a..0acb3c069b 100644
      "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": lambda: int(
          os.environ.get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE", "5")
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index a4ebedfa37..320716d085 100644
+index 25e71ea355..d578ef68dd 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -14,6 +14,7 @@ from vllm.config import VllmConfig
@@ -122,10 +122,10 @@ index a4ebedfa37..320716d085 100644
  from vllm.distributed import get_pp_group
  from vllm.forward_context import get_forward_context, is_forward_context_available
 +from vllm.logger import init_logger
+ from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
  from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
- from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-@@ -66,7 +67,6 @@ from vllm.model_executor.models.utils import (
+@@ -67,7 +68,6 @@ from vllm.model_executor.models.utils import (
      _merge_multimodal_embeddings,
      extract_layer_index,
      get_fused_shared_expert_layers,
@@ -133,16 +133,16 @@ index a4ebedfa37..320716d085 100644
      make_layers,
      maybe_fuse_shared_experts,
      maybe_prefix,
-@@ -92,6 +92,8 @@ from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
+@@ -99,6 +99,8 @@ from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
  from .ple_layer import Qwen4ExpPLELayer
  from .qsa import Qwen4ExpQSAAttention
  
 +logger = init_logger(__name__)
 +
- # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
- # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
- _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
-@@ -421,7 +423,34 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+ 
+ def without_modelopt_fp4(
+     quant_config: QuantizationConfig | None,
+@@ -487,7 +489,34 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
              moe.experts.update_expert_map()
  
  
@@ -177,7 +177,7 @@ index a4ebedfa37..320716d085 100644
      hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
  
      def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-@@ -437,6 +466,13 @@ class Qwen4ExpModel(nn.Module):
+@@ -503,6 +532,13 @@ class Qwen4ExpModel(nn.Module):
              vllm_config.parallel_config.use_sequence_parallel_moe
          )
          self.vocab_size = config.vocab_size
@@ -191,7 +191,7 @@ index a4ebedfa37..320716d085 100644
          self._qsa_layer_ids = frozenset(
              layer_idx
              for layer_idx, layer_type in enumerate(config.layer_types)
-@@ -479,10 +515,6 @@ class Qwen4ExpModel(nn.Module):
+@@ -545,10 +581,6 @@ class Qwen4ExpModel(nn.Module):
              Qwen4ExpSparseMoeBlock,
              enable_eplb=vllm_config.parallel_config.enable_eplb,
          )
@@ -202,7 +202,7 @@ index a4ebedfa37..320716d085 100644
  
          self.hyper_connection_mixer: GatedResidual | None
          if get_pp_group().is_last_rank:
-@@ -539,6 +571,27 @@ class Qwen4ExpModel(nn.Module):
+@@ -605,6 +637,27 @@ class Qwen4ExpModel(nn.Module):
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
          return self.embed_tokens(input_ids)
  
@@ -230,7 +230,7 @@ index a4ebedfa37..320716d085 100644
      @staticmethod
      def _start_layer_ple_prefetch(
          layer: nn.Module,
-@@ -588,8 +641,23 @@ class Qwen4ExpModel(nn.Module):
+@@ -654,8 +707,23 @@ class Qwen4ExpModel(nn.Module):
          else:
              if intermediate_tensors is None:
                  raise ValueError("pipeline stage requires intermediate tensors")
@@ -256,7 +256,7 @@ index a4ebedfa37..320716d085 100644
          full_num_tokens = positions.shape[-1]
          block_output = None
          injection = None
-@@ -654,7 +722,12 @@ class Qwen4ExpModel(nn.Module):
+@@ -720,7 +788,12 @@ class Qwen4ExpModel(nn.Module):
                  hidden_states = last_layer.mlp_hyper_connection.combine(
                      hidden_states, block_output, injection
                  )
