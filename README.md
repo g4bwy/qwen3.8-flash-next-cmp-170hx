@@ -175,9 +175,19 @@ The script sets:
 
 Startup checks for the YaRN lane:
 
-1. `Using max model len <N>` appears twice, once for the target and once for
-   the `Qwen4ExpMTP` draft. A second, smaller number means patch 2 is missing,
-   and MTP acceptance falls as context deepens.
+1. `Using max model len` prints twice at base 70d00f8b31: `1000000` for the
+   target and `262144` for the `Qwen4ExpMTP` draft config. Both the shipped
+   YaRN boot and an unscaled RoPE boot print that pair, so a smaller second
+   number no longer means patch 2 is missing. The drafter still has to end up
+   inside the target window. When the draft value is below it,
+   `vllm/config/speculative.py` prints `Overriding draft model
+   max_position_embeddings from 262144 to the target model's max_model_len
+   (1000000); the draft shares the target's positional space.` An unscaled
+   RoPE boot prints that line. The shipped YaRN boot prints no override line at
+   all, so identify that boot by its hf_overrides echo of `rope_type` yarn with
+   `factor` 4.0 and `original_max_position_embeddings` 262144. Acceptance
+   decaying with depth is what a missing patch 2 looks like, and the accept
+   window at depth is how you catch it.
 2. The log prints `Maximum concurrency for <N> tokens per request: X.XXx`.
    Below 1.0 the box cannot serve its own context length, so lower
    `--max-model-len`.
@@ -393,9 +403,11 @@ reading any two rows as a comparison.
   full streams fit at 1M on the shipped pool, 5,107,462 = 5.11x), fewer bytes,
   or a different checkpoint.
 - MTP acceptance: 4.75-4.9 mean length at MTP-4 on pinned salt, 3.7-4.0 at
-  MTP-3, stable to full 1M depth. Acceptance that decays with depth means
-  patch 2 is missing. Cell-to-cell scatter on rotating prompts is the content
-  lottery at depth 4+. Pin `--salt` for comparisons and rotate it for ranges.
+  MTP-3, stable to full 1M depth. Acceptance that decays with depth is the
+  symptom to watch, and at this base the boot log no longer distinguishes it,
+  so the accept window at depth decides. Cell-to-cell scatter on rotating
+  prompts is the content lottery at depth 4+. Pin `--salt` for comparisons and
+  rotate it for ranges.
 - Oversubscription never preempted in any grid. The scheduler gates admission,
   extra streams queue, and preemptions stayed 0 in every concurrency cell.
 
