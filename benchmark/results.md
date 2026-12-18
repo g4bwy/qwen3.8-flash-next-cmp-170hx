@@ -6098,3 +6098,22 @@ acceptance, leaving n=2, and needs one clean repeat. Production unchanged: `bb19
 - 1 hour of box time went to a falsified gate. The README startup check corrected in the same commit read a second, smaller `Using max model len` as proof that patch 2 was missing, and it aborted the first attempt at this experiment on an otherwise healthy arm boot.
 - 0 measurements between 256k and 947k, so the crossover sits in that gap, because the arm's 512k cell was dropped by the mid-run reorder. The accept window, the tool battery and the cold cell were not run on the arm. The lane was restored to the shipped configuration and re-gated, and the restore boot prints the shipped pool of 5,107,462 again. Depth 900000 is unusable on a 1,000,000 window and returns HTTP 400.
 - Verdict: the community result did not replicate on the official FP8 checkpoint at this depth on this engine. Keep the shipped static YaRN. No lane change came out of this.
+
+### Looped lane eval 0031 (2026-12-13): PARK
+
+- Full record: `experiments/0031-loop-eval.md`. Correctness first: the port was not equivalent at `LOOP_FOLD=none` until the per-pass cache fix. After the fix 201/201 token ids agree at 6.7e-08 first-token logits diff.
+- Campaign 0031, 60 checked integer prompts, cap 4096, greedy. Stock reads TTFT 8.880 s, wall 13.657 s, sustained 223.264, 60/60. Perpass+packed T=2 reads TTFT 22.402 s, wall 29.453 s, sustained 160.140, 59/60, token ratio 0.8924. T=3 at 512000 reads TTFT 32.818 s, wall 47.159 s, sustained 92.510, 60/60, ratio 0.9263.
+- Break-even: T=2 needs above 28.3% token savings, T=3 above 58.6%, and the two-visit design above 19.3%. Measured savings are 7.4 to 10.8%.
+- Verdict PARK. No measured configuration ties stock. TTFT alone exceeds the whole stock wall.
+- Caveat: decode is not boot-to-boot reproducible. Three boots read acceptance 4.822, 4.711 and 4.799 on identical args, so single draws carry about 0.1 noise.
+
+### Two-visit split-core 0034 (2026-12-13)
+
+- Full record: `experiments/0034-two-visit-d.md`. Campaign 0034, run 20261213T221420Z, exit 0, 1275 s, dsv41 restored.
+- Pool 1,695,522 tokens against 1,373,000 on the old split and 2,160,000 expected. Ratio vs old 1.2349 against expected 1.5732, so 464,478 tokens below the expectation. Carry buffers 2 x 199 MiB at 9728 rows cover 46,938 tokens, 0.0277 of the pool.
+- c=1: stock TTFT 8.912 s, wall 13.724, sustained 223.5, acceptance 4.817, pool 5,107,462. Two-visit-d TTFT 32.219 s, wall 39.502, sustained 155.6, acceptance 4.706.
+- c=8: stock TTFT 37.099 s at 67 % fill, wall 57.579, sustained 1,060.4, acceptance 4.845. Two-visit-d TTFT 138.568 s, p95 168.698, wall 187.376, sustained 646.3, acceptance 4.552.
+- Ratios vs stock at c=1: prefill 0.2766, decode 0.6607, sustained 0.6961, wall 2.8783. At c=8: prefill 0.2677, decode 0.5217, sustained 0.6095, wall 3.2542.
+- Chat probe at temperature 0, 32 tokens: both arms produced the same 32 tokens, tokens_sha256 25db2d25 and text_sha256 9732e673, with different first-token logprobs.
+- Verdict: D does not make the looped lane competitive. TTFT 32 s against stock 8.9 s, and the pool gain is 23 percent, not the expected 57 percent. Decode at c=8 improves on the old split, 646 against 604, but stays at 0.61x stock.
+- Caveat: decode is not boot-to-boot reproducible, acceptance 4.7 to 4.8.
