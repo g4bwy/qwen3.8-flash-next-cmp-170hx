@@ -1,7 +1,7 @@
 # Qwen3.8-Flash-Next-FP8 (official checkpoint) on 4x CMP170HX / PP=4 / MTP-4, optional W8A16 lane
 
 Patches over vLLM mainline, running with uv venv.
-No bullshit slop-wall-of-text (almost...), no docker, no opaque scripts, no nonsense.
+No bullshit slop-wall-of-text (almost... EDIT: well, so much for brevity, QFN likes verbose talk), no docker, no opaque scripts, no nonsense.
 The thing's basically debugging and optimizing itself, so expect some slop, but trying to avoid it as much as possible.
 
 Shipped-lane numbers are in [Throughput](#throughput). At the shipped 9728 chunk
