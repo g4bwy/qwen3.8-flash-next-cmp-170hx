@@ -1,4 +1,4 @@
-From 7185d4367a881d0234013ff44657d826fce243a8 Mon Sep 17 00:00:00 2001
+From 75f5132b0e535e9b3887a322ba2d48faa01f4905 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 23 Oct 2026 10:09:31 +0200
 Subject: [PATCH 7/9] [Perf][Qwen4Exp] Score dense BF16 linears as W8A8 int8 on
@@ -342,10 +342,10 @@ index 0000000000..42ee27b2e5
 +        method.apply(_linear(n=n, k=k), x)
 +        assert calls == [("bf16", 2, 1024)]
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 967059ad10..e507e32eb0 100644
+index a467cf09a4..654afc8d4a 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -136,6 +136,7 @@ if TYPE_CHECKING:
+@@ -137,6 +137,7 @@ if TYPE_CHECKING:
      VLLM_SAFETENSORS_DROP_CACHE: bool = False
      VLLM_QWEN4EXP_PP_INT8_HOP: bool = False
      VLLM_QWEN4EXP_DRAFT_W8A8: bool = False
@@ -353,7 +353,7 @@ index 967059ad10..e507e32eb0 100644
      VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
      VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
      VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
-@@ -1210,6 +1211,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1233,6 +1234,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_QWEN4EXP_DRAFT_W8A8": lambda: (
          os.getenv("VLLM_QWEN4EXP_DRAFT_W8A8", "0").lower() in ("1", "true")
      ),
@@ -537,7 +537,7 @@ index 0000000000..9f8d8b0d4a
 +        sum(isinstance(c, LinearBase) for c in module.modules()),
 +    )
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index d578ef68dd..5165470902 100644
+index 969c060a95..f0b7cfd909 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -548,7 +548,7 @@ index d578ef68dd..5165470902 100644
  from .hyperconnection import (
      BlockOutput,
      GatedResidual,
-@@ -930,6 +931,7 @@ class Qwen4ExpForCausalLM(
+@@ -935,6 +936,7 @@ class Qwen4ExpForCausalLM(
          )
          self.set_moe_parameters(self.model.layers)
          enable_qwen4_exp_low_latency_gemm(self, self.model_config.dtype)
@@ -557,10 +557,10 @@ index d578ef68dd..5165470902 100644
              # Precompile the fused HC down+SiLU kernels for every CUDA-graph
              # capture size in the fused dispatch range, so no CuTe-DSL JIT
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index f04c9547db..6a28b1ecae 100644
+index 92f5f3d4a0..c6766f8846 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
-@@ -55,6 +55,7 @@ from vllm.models.common.ops.sequence_parallel import (
+@@ -59,6 +59,7 @@ from vllm.models.common.ops.sequence_parallel import (
  from vllm.sequence import IntermediateTensors
  
  from ..common.hyperconnection import is_hc_sequence_parallel_enabled
@@ -568,7 +568,7 @@ index f04c9547db..6a28b1ecae 100644
  from .hyperconnection import GatedResidual, HyperConnectionConfig
  from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
  from .model import (
-@@ -566,6 +567,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -576,6 +577,7 @@ class Qwen4ExpMTP(
          )
          self.set_moe_parameters(self.model.layers)
          enable_qwen4_exp_low_latency_gemm(self, vllm_config.model_config.dtype)

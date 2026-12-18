@@ -68,6 +68,8 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # The 173 GiB checkpoint is read once into VRAM; drop its page cache as each
 # shard is consumed so the load does not evict cache worth keeping. Requires
 # patches/0003-Model-Loader-Drop-consumed-shard-pages-from-the-page.patch.
+# Upstream --release-weight-page-cache fadvises whole files at end of load,
+# with no PLE range awareness: enabling both evicts the host-PLE table pages.
 export VLLM_SAFETENSORS_DROP_CACHE=1
 
 # Ship the pipeline handoff as per-token per-stream int8 instead of the bf16
@@ -129,7 +131,7 @@ fi
 
 # Flag-only A/B of the QSA index cache. The selection scan streams the compressed
 # key cache, and the lane default is "auto", which the QSA indexer resolves to bf16
-# (nvidia/indexer_qsa.py:152-163 accepts only "bf16" or "fp8"). IKD=fp8 stores those
+# (nvidia/qsa_indexer.py:165-186 accepts only "bf16" or "fp8"). IKD=fp8 stores those
 # rows as e4m3, halving the bytes the scan reads at a cost of selection accuracy, so
 # it must be certified with the fixed-salt accept window, not on speed alone. The
 # index cache is not the KV pool, so the pool line should not move. Unset keeps the

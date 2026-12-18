@@ -1,4 +1,4 @@
-From f3b71db6a66131d4aeab9b578e349ffeed834d0b Mon Sep 17 00:00:00 2001
+From 4a9c87bff75d8d2363460f4ef8030d5db71d27f8 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Tue, 27 Oct 2026 10:37:50 +0100
 Subject: [PATCH 1/9] [Test][Qwen4Exp] Keep the pipeline-parallel contracts

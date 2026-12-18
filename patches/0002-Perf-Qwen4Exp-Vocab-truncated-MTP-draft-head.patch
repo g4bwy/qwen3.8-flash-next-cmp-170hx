@@ -1,38 +1,25 @@
-From 37a9583e9f5841e97fa606ee3cf2613c07a7f456 Mon Sep 17 00:00:00 2001
+From f7ac0e3e66a93bbf253edd5ce9799fda1f808d1e Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Mon, 5 Oct 2026 10:24:14 +0200
 Subject: [PATCH 2/9] [Perf][Qwen4Exp] Vocab-truncated MTP draft head
 
-Every draft token of MTP speculation runs compute_logits with the full
-248,320-row lm_head: on sm_80 at the ~1.1 TB/s measured for these cards
-that is ~1.2 ms per draft step of a ~19 ms iteration, 12-18% of decode
-spent scoring vocabulary the model almost never emits. When the model
-directory contains mtp_draft_vocab_ids.pt plus an
-mtp.draft_lm_head.weight tensor (both produced by
-benchmark/build_draft_vocab.py from the model's own outputs), the
-drafter scores that small head instead and scatters the logits back
-into full-vocabulary space with -inf elsewhere, so every downstream
-path keeps its exact shape and semantics.
+Every draft token of MTP speculation scores the full 248,320-row
+lm_head. When the model directory has mtp_draft_vocab_ids.pt plus an
+mtp.draft_lm_head.weight tensor, the drafter scores that small head
+instead. expand_draft_logits scatters the logits into full-vocabulary
+space with -inf elsewhere, the mtp.draft_lm_head.* names remap onto
+it, and full_head_window keeps it out of mixed prefill windows.
+Mechanism follows syv-ai/HyperQwen's qwen3_5-mtp-draft-vocab patch.
 
-Output quality is unchanged by construction: the verifier is the
-target model and never sees the draft head; an id outside the draft
-vocabulary can only stop being proposed, never be wrong. Acceptance
-may dip with vocabulary coverage; keep the id list counted from this
-model's own generations.
-
-When the draft head is active the full lm_head module is not created
-and its checkpoint rows (shared_head.head / lm_head) are skipped at
-load, returning ~1.27 GiB on the last pipeline rank.
-
-Mechanism and the coverage lesson (a generic list covering 92% costs
-~10% throughput; a counted list covering 97.5% does not) follow
-syv-ai/HyperQwen's qwen3_5-mtp-draft-vocab patch, adapted to the
-qwen4_exp MTP module. Opt out by deleting the two files.
+Upstream 2ef14f90f0 (#72846) now omits the drafter's own lm_head
+allocation and filters lm_head. and model.embed_tokens. at load, so
+that saving is upstream behavior and our shared_head.head skip is a
+harmless belt-and-braces filter here.
 ---
  .../models/qwen4_exp/test_mtp_draft_vocab.py  | 29 ++++++++
- vllm/models/qwen4_exp/nvidia/mtp.py           | 71 +++++++++++++++++++
+ vllm/models/qwen4_exp/nvidia/mtp.py           | 73 ++++++++++++++++++-
  .../target_dependent_ar/speculator.py         |  7 ++
- 3 files changed, 107 insertions(+)
+ 3 files changed, 108 insertions(+), 1 deletion(-)
  create mode 100644 tests/models/qwen4_exp/test_mtp_draft_vocab.py
 
 diff --git a/tests/models/qwen4_exp/test_mtp_draft_vocab.py b/tests/models/qwen4_exp/test_mtp_draft_vocab.py
@@ -71,7 +58,7 @@ index 0000000000..dddb7c8f81
 +    assert _remap_mtp_weight_name("mtp.draft_lm_head.weight") == "draft_lm_head.weight"
 +    assert _remap_mtp_weight_name("mtp.shared_head.head.weight") == "lm_head.weight"
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index 1efb3c131b..1a2ae8987d 100644
+index 3c1ac63bd8..0e7139737e 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -13,6 +13,7 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
@@ -90,7 +77,7 @@ index 1efb3c131b..1a2ae8987d 100644
  from vllm.model_executor.layers.layernorm import GemmaRMSNorm
  from vllm.model_executor.layers.linear import ColumnParallelLinear
  from vllm.model_executor.layers.logits_processor import LogitsProcessor
-@@ -92,6 +94,23 @@ def _remap_quantized_layers(
+@@ -96,6 +98,23 @@ def _remap_quantized_layers(
      }
  
  
@@ -114,7 +101,7 @@ index 1efb3c131b..1a2ae8987d 100644
  def _remap_mtp_weight_name(name: str) -> str | None:
      """Map Qwen4Exp checkpoint paths into the standalone draft model."""
      for checkpoint_prefix in (
-@@ -106,6 +125,8 @@ def _remap_mtp_weight_name(name: str) -> str | None:
+@@ -110,6 +129,8 @@ def _remap_mtp_weight_name(name: str) -> str | None:
          name = f"model.{name}"
      if name.startswith("model.mtp."):
          name = name.removeprefix("model.")
@@ -123,10 +110,11 @@ index 1efb3c131b..1a2ae8987d 100644
      if name.startswith("mtp.shared_head.head."):
          return name.replace("mtp.shared_head.head.", "lm_head.", 1)
      if name.startswith("model.shared_head.head."):
-@@ -458,6 +479,41 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -475,7 +496,42 @@ class Qwen4ExpMTP(
              prefix=maybe_prefix(prefix, "mtp"),
          )
  
+-        # Installed from the target by `load_eagle_model`.
 +        self.draft_lm_head = None
 +        self.draft_logits_processor = None
 +        self.full_head_window = False
@@ -159,13 +147,14 @@ index 1efb3c131b..1a2ae8987d 100644
 +                int(ids.numel()),
 +            )
 +
-+        # The full head stays resident either way: mixed prefill windows draft
-+        # eagerly and score the whole vocabulary there, while graphed decode
-+        # rounds replay the small head.
-         if config.tie_word_embeddings:
-             self.lm_head = self.model.embed_tokens
-         else:
-@@ -499,11 +555,26 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
++        # Installed from the target by `load_eagle_model`. The full head stays
++        # available either way: mixed prefill windows draft eagerly and score
++        # the whole vocabulary there, while graphed decode rounds replay the
++        # small head.
+         self.lm_head: ParallelLMHead | None = None
+ 
+         self.logits_processor = LogitsProcessor(config.vocab_size)
+@@ -509,14 +565,29 @@ class Qwen4ExpMTP(
      def compute_logits(
          self, hidden_states: torch.Tensor, spec_step_idx: int = 0
      ) -> torch.Tensor | None:
@@ -178,6 +167,9 @@ index 1efb3c131b..1a2ae8987d 100644
 +                ids = ids.to(sub.device)
 +                self.draft_vocab_ids = ids
 +            return expand_draft_logits(sub, ids, self.config.vocab_size)
+         assert self.lm_head is not None, (
+             "lm_head must be shared from the target model before inference"
+         )
          return self.logits_processor(self.lm_head, hidden_states)
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -190,8 +182,8 @@ index 1efb3c131b..1a2ae8987d 100644
 +                if draft_active and "shared_head.head" in name:
 +                    continue
                  remapped_name = _remap_mtp_weight_name(name)
-                 if remapped_name is not None:
-                     yield remapped_name, weight
+                 if remapped_name is not None and not remapped_name.startswith(
+                     ("lm_head.", "model.embed_tokens.")
 diff --git a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py b/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
 index a27a859284..dbbe3ac1cc 100644
 --- a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py

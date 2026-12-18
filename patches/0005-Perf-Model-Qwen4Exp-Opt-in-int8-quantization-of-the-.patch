@@ -1,4 +1,4 @@
-From 02dc87e0908f442e0b9fdc7b580cb4a89cd28bff Mon Sep 17 00:00:00 2001
+From 7422a8cd5c2e9f179584f0fe6907405ed6e12f48 Mon Sep 17 00:00:00 2001
 From: Gabriel FORTE <2580288+g4bwy@users.noreply.github.com>
 Date: Fri, 16 Oct 2026 11:21:02 +0200
 Subject: [PATCH 5/9] [Perf][Model][Qwen4Exp] Opt-in int8 quantization of the
@@ -92,10 +92,10 @@ index 0000000000..9ea255101b
 +        "and breaks profile_run under VLLM_QWEN4EXP_PP_INT8_HOP"
 +    )
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 10004421f5..fe61bd23c7 100644
+index 12f6f6a08a..83e21fc1e7 100644
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -134,6 +134,7 @@ if TYPE_CHECKING:
+@@ -135,6 +135,7 @@ if TYPE_CHECKING:
      VLLM_USE_TRITON_AWQ: bool = False
      VLLM_FASTSAFETENSORS_QUEUE_SIZE: int = 0
      VLLM_SAFETENSORS_DROP_CACHE: bool = False
@@ -103,7 +103,7 @@ index 10004421f5..fe61bd23c7 100644
      VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
      VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
      VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
-@@ -1197,6 +1198,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -1220,6 +1221,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
      "VLLM_SAFETENSORS_DROP_CACHE": lambda: (
          os.getenv("VLLM_SAFETENSORS_DROP_CACHE", "0").lower() in ("1", "true")
      ),
@@ -114,7 +114,7 @@ index 10004421f5..fe61bd23c7 100644
      "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": lambda: int(
          os.environ.get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE", "5")
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 25e71ea355..d578ef68dd 100644
+index 73a75f0d68..969c060a95 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -14,6 +14,7 @@ from vllm.config import VllmConfig

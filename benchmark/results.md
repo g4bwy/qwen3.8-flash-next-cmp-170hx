@@ -6117,3 +6117,43 @@ acceptance, leaving n=2, and needs one clean repeat. Production unchanged: `bb19
 - Chat probe at temperature 0, 32 tokens: both arms produced the same 32 tokens, tokens_sha256 25db2d25 and text_sha256 9732e673, with different first-token logprobs.
 - Verdict: D does not make the looped lane competitive. TTFT 32 s against stock 8.9 s, and the pool gain is 23 percent, not the expected 57 percent. Decode at c=8 improves on the old split, 646 against 604, but stays at 0.61x stock.
 - Caveat: decode is not boot-to-boot reproducible, acceptance 4.7 to 4.8.
+
+### qwen38-pp rebase onto 254f5daec0; patch 2 re-scoped after #72846 (2026-12-18)
+
+- Base 254f5daec0b76f223d4e2af103099841103c4380 ('[Bugfix][Frontend] Memoize parser-engine drop info across requests', #63161, 2026-12-17), +783 commits from 70d00f8b31. 9 patches, 16 touched files, all pure Python.
+- Wheel 0.36.0rc1.dev322+g254f5daec, cu132, cp311-abi3, x86_64 and aarch64. The version line moved 0.35.0 -> 0.36.0 and the wheel tag rolled cp38-abi3 -> cp311-abi3.
+- Branch qwen38-pp-254f5daec0, tip e814cd0a264efc1124a80013251a5fcece042fda, tree 286b4172a7afe016e34016b4c63a45f29b679549, worktree wt-rebase-1218. Previous lane: base 70d00f8b31, tip 903fcbeada, tree 09433612f08879ed5a1a86e82fe1cfaceac7b49c.
+- Chain in order: 4a9c87bff7, f7ac0e3e66, 3de1546548, 0e3463970c, 7422a8cd5c, 016cb91b95, 75f5132b0e, 0d8ff56bd9, e814cd0a26. The message reword re-parented patches 3 to 9, so patch 1 is the only sha carry-over inside this base.
+- NOT DEPLOYED. The box still runs dev585+g903fcbead on base 70d00f8b31. No probe boot on the new base, so this cycle records no pool, TTFT, acceptance or group figure.
+- CONFLICTS: one hand edit, patch 2. Upstream 2ef14f90f0 (#72846) deleted the drafter's own lm_head construction, added `assert self.lm_head is not None` in compute_logits, and filters lm_head. and model.embed_tokens. in load_weights. Our small-head fast path now sits before the new assert, and our skip filter sits above upstream's prefix filter. One comment line in patch 2 was reworded because the base made it factually wrong.
+- Patch 6 moved anchor lines only, from the upstream `class Qwen4ExpMTP(` reflow.
+- Patch 7 moved anchor lines only, from the upstream rename of test_ple.py.
+- Patches 1, 3, 4, 5, 8 and 9 applied at new offsets with no conflict.
+- MESSAGE REWORD, patch 2, no code change. The old message credited this series with stopping the full draft lm_head allocation and returning about 1.27 GiB on the last pipeline rank. The base ships that now. The new message claims only the vocab-truncated draft head, expand_draft_logits with the -inf fill, the mtp.draft_lm_head.* weight remap and the full_head_window switch, and records the allocation saving and the skip filter as upstream behavior kept as a harmless belt-and-braces filter.
+- GATES: range-diff of 70d00f8b31..903fcbeada against 254f5daec0..HEAD reads 6 `=` and 3 `!`, the three being patches 2, 6 and 7. The 6 and 7 marks are context-only, proven by identical patch-ids.
+- patch-id --stable and --unstable both match on 8 of 9 patches. Only patch 2 differs, and that is its one reworded comment line.
+- Four independent pristine `git am --keep-non-patch` replays into detached worktrees at the base all produced tree 286b4172a7afe016e34016b4c63a45f29b679549. Two ran before the reword, one ran on the step 1 export after it, and one ran on the published patches/ set in this commit. Worktrees removed and pruned.
+- Lint: ruff pin unchanged base to base at v0.17.2 (git show 254f5daec0:.pre-commit-config.yaml). ruff check and ruff format --check clean on all 16 touched files.
+- Because the chain is pure Python, re-applying it onto this base needs no rebuild. A new base does, since the wheel is pinned to a commit.
+- ABSORPTION: pickaxe over 70d00f8b31..254f5daec0 empty for 8 of 9 patches. The one hit is patch 3's FADV_DONTNEED probe, landing on 0948c8ddc1 (#58625). Control -S"SingleRankGroup" returns 6 commits in the same window.
+- What upstream absorbed from this series in the range:
+- 2ef14f90f0 (#72846) drops the drafter's own full lm_head module. That is patch 2's module-allocation saving, the ~1.27 GiB on the last pipeline rank.
+- The same commit filters lm_head. and model.embed_tokens. inside load_weights, so patch 2's shared_head.head skip is redundant there and stays only as belt-and-braces.
+- Nothing else was absorbed. No patch is retired and all 9 stay.
+- Adjacent rather than absorbed: a7969e71 (#73057) adds SM80 CuTe-DSL skinny GEMM plans for the exact layers patches 6-8 arm, so patch 7 declines them. It overlaps the arm premise, not our code.
+- CPU PARITY GATE. New venv /home/gab/test/wt-rebase-1218/.venv, precompiled wheel commit 254f5daec0, variant cu132, humming-kernels 0.1.21.post1.
+
+| tree | collected | passed | skipped | xfailed | failed | errors |
+|---|---:|---:|---:|---:|---:|---:|
+| branch qwen38-pp-254f5daec0 | 1790 | 780 | 810 | 2 | 135 | 63 |
+| pristine 254f5daec0 | 1730 | 720 | 810 | 2 | 135 | 63 |
+
+- Diff set 1, branch-only nodeids: 60, all PASS, and they are exactly the chain's own tests.
+- Diff set 2, pristine-only nodeids: 0. Nothing upstream went missing.
+- Diff set 3, status flips: 0.
+- Diff set 4, FAIL and ERROR names: identical sets on both trees. The 135 plus 63 come from hidden-CUDA gating, `RuntimeError: Failed to infer device type` at vllm/config/device.py:46 on 114 of them. Stable across repeats, not network.
+- Raw runs kept in /tmp/parity-1218/: branch.txt, branch-run2.txt, pristine.txt, pristine-run2.txt, branch-only-nodeids.txt.
+- serve-4x-1m.sh flags unchanged this cycle. Two comment fixes only: the QSA gate now cites vllm/models/qwen4_exp/nvidia/qsa_indexer.py 165-186, since the file it named does not exist at either base, and the VLLM_SAFETENSORS_DROP_CACHE gate now warns against pairing with upstream --release-weight-page-cache.
+- The warning has a mechanism. 0948c8ddc1's `_release_page_cache` fadvises each file from offset 0 to the end and runs at end of load, so it has no PLE range awareness and would evict the pinned host-PLE table pages. Patch 3 could be re-homed onto that helper later.
+- ece69698e0 (#57294) adds a CPU backend that copies qwen4_exp/cpu/{ngram_embedding,ple_layer,ops/ple}.py without this series' fixes. Recorded and untouched, our patches do not reach that directory.
+- Docs state after this cycle: README pins the new base, the new tree hash and the new wheel, and its pool and boot-gate literals are marked as previous-base. OPS-AGENT.md unchanged, it records the live lane.

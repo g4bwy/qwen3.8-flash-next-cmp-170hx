@@ -19,9 +19,9 @@ prefill measured on this box, and the shipped lane runs at that budget.
 - PCIe is the limit. Gen2, GPU1 at x16, GPU0/2/3 at x4, and `nvidia-smi topo -m`
   puts every pair at NODE distance. A ring is only as wide as its narrowest
   card, so budget about 2 GB/s between any two GPUs, not 8. NCCL needs
-  `NCCL_P2P_LEVEL=SYS` to use peer DMA here at all. At base 70d00f8b31 the PP
-  transport probe attempts copy engines first and declines here because the
-  GPUs are not all directly connected, so the boot logs NCCL.
+  `NCCL_P2P_LEVEL=SYS` to use peer DMA here at all. At the previous base
+  70d00f8b31 the PP transport probe attempts copy engines first and declines
+  here because the GPUs are not all directly connected, so the boot logs NCCL.
 - Checkpoint: [`Qwen/Qwen3.8-Flash-Next-FP8`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)
   (official FP8). The serve script pulls this tag by default. Override with
   `MODEL=/local/path`.
@@ -32,7 +32,7 @@ prefill measured on this box, and the shipped lane runs at that budget.
   TTFT and 7.7 % of prefill rate, and buys 4.3 % more KV pool that the
   five-resident cell showed does not convert. The old +6 % and +20 % pair mixed
   depth with quantization, at the same depth the 2026-10-12 edge was +2 to +6 %.
-- Base commit: `70d00f8b312e253093c9dfde9c6d8d389e97b462` (vllm-project/vllm main, 2026-12-08; newest main with a published cu132 wheel, `0.35.0rc1.dev576+g70d00f8b3`).
+- Base commit: `254f5daec0b76f223d4e2af103099841103c4380` (vllm-project/vllm main, 2026-12-17; newest main with a published cu132 wheel, `0.36.0rc1.dev322+g254f5daec`).
 - 9 patches, all ours. The ninth is the mamba checkpoint-grid block pin
   (`VLLM_MAMBA_CHECKPOINT_BLOCK_PIN=1`, default via serve): it declines
   #65186's 64-token GDN grid so the scheduler LCM stays 3232 and grown
@@ -42,11 +42,11 @@ prefill measured on this box, and the shipped lane runs at that budget.
   backend); the mmap row-read speedup can be re-homed onto it if the file
   path is ever revived. After
   applying them, `git rev-parse HEAD^{tree}` must print
-  `09433612f08879ed5a1a86e82fe1cfaceac7b49c`. If it does not, you applied
+  `286b4172a7afe016e34016b4c63a45f29b679549`. If it does not, you applied
   something else or onto something else.
-- The base pins `humming-kernels[cu13]` to 0.1.20 (0.1.12 fails the
-  `vllm/utils/humming.py` imports). The editable precompiled install
-  upgrades it with the wheel; check `pip show humming-kernels` on fender.
+- The base pins `humming-kernels[cu13]` to 0.1.21.post1. The floor is 0.1.20
+  (0.1.12 fails the `vllm/utils/humming.py` imports). The editable precompiled
+  install upgrades it with the wheel; check `pip show humming-kernels` on fender.
 - The series' first three patches (drafter last-rank branch, PP+PLE ban lift,
   per-stage KV planning) merged upstream as #60234 on 2026-10-27, so the base
   now boots PP+MTP+PLE on this checkpoint unpatched. Patch 1 keeps the
@@ -58,13 +58,13 @@ prefill measured on this box, and the shipped lane runs at that budget.
 ```bash
 git clone https://github.com/vllm-project/vllm
 cd vllm
-git checkout 70d00f8b312e253093c9dfde9c6d8d389e97b462
+git checkout 254f5daec0b76f223d4e2af103099841103c4380
 git am --keep-non-patch /path/to/patchset-qwen38-pp/patches/00*.patch
-git rev-parse 'HEAD^{tree}'   # 09433612f08879ed5a1a86e82fe1cfaceac7b49c
+git rev-parse 'HEAD^{tree}'   # 286b4172a7afe016e34016b4c63a45f29b679549
 ```
 
 To redo after editing a patch: `git am --abort` (or `git reset --hard
-70d00f8b312e253093c9dfde9c6d8d389e97b462`), then re-run the `git am`.
+254f5daec0b76f223d4e2af103099841103c4380`), then re-run the `git am`.
 
 ## Build
 
@@ -74,7 +74,7 @@ Python 3.12, `uv` on PATH ([install](https://docs.astral.sh/uv/)).
 uv venv --python 3.12
 source .venv/bin/activate
 VLLM_USE_PRECOMPILED=1 \
-VLLM_PRECOMPILED_WHEEL_COMMIT=70d00f8b312e253093c9dfde9c6d8d389e97b462 \
+VLLM_PRECOMPILED_WHEEL_COMMIT=254f5daec0b76f223d4e2af103099841103c4380 \
 VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
   uv pip install -e . --torch-backend=auto
 ```
@@ -87,7 +87,7 @@ that commit must satisfy two rules:
    `https://wheels.vllm.ai/<sha>/cu132/vllm/metadata.json` and stops on 404.
    Wheel CI lags main by hours, so walk down from the tip and take the newest
    commit that answers 200. The wheel for this base:
-   `0.35.0rc1.dev576+g70d00f8b3`, cp38-abi3, x86_64 and aarch64. Match the
+   `0.36.0rc1.dev322+g254f5daec`, cp311-abi3, x86_64 and aarch64. Match the
    `+g<sha>` tail to your base. Ignore the leading number, which only tracks
    upstream packaging. Commits before 2026-11-10 have only cu130 and later
    ones only cu132, there is no root-variant fallback, and the variant
@@ -121,8 +121,8 @@ One service script, the shipped state:
 ```
 
 4x cards, PP=4, partition `13,12,12,11`, 1,000,000 context at static YaRN 4.0,
-MTP-4 draft depth, KV pool 5,107,462 = 5.11x one full request on fp8 KV, five
-full 1M residents. Prefix it with `PROF=1` to
+MTP-4 draft depth, KV pool 5,107,462 (previous base 70d00f8b31) = 5.11x one
+full request on fp8 KV, five full 1M residents. Prefix it with `PROF=1` to
 arm the capped torch profiler for step-anatomy runs (benchmark/phase_probe.py).
 Retired configs are in [archive/](archive/README.md): the 3-card set, the
 262k and 512k lanes, and the rejected TP=4+EP trial, each with its tables.
@@ -175,8 +175,9 @@ The script sets:
 
 Startup checks for the YaRN lane:
 
-1. `Using max model len` prints twice at base 70d00f8b31: `1000000` for the
-   target and `262144` for the `Qwen4ExpMTP` draft config. Both the shipped
+1. `Using max model len` prints twice at the previous base 70d00f8b31:
+   `1000000` for the target and `262144` for the `Qwen4ExpMTP` draft
+   config. Both the shipped
    YaRN boot and an unscaled RoPE boot print that pair, so a smaller second
    number no longer means patch 2 is missing. The drafter still has to end up
    inside the target window. When the draft value is below it,
@@ -400,8 +401,8 @@ reading any two rows as a comparison.
   GEMM traffic at the measured 580-790 GB/s solo band and the rest in
   per-layer state machinery and glue. The visible NCCL time is structural PP
   bubble that only concurrency reclaims. What remains: batch residency (five
-  full streams fit at 1M on the shipped pool, 5,107,462 = 5.11x), fewer bytes,
-  or a different checkpoint.
+  full streams fit at 1M on the shipped pool of 5,107,462 = 5.11x, previous
+  base 70d00f8b31), fewer bytes, or a different checkpoint.
 - MTP acceptance: 4.75-4.9 mean length at MTP-4 on pinned salt, 3.7-4.0 at
   MTP-3, stable to full 1M depth. Acceptance that decays with depth is the
   symptom to watch, and at this base the boot log no longer distinguishes it,
@@ -454,7 +455,7 @@ about one position in 130 moves because of the quantization. Full tables:
 |---|---|
 | 1 | Regression guards for the PP+PLE+MTP contracts #60234 merged without tests: the drafter drafts on the last rank, PP is accepted with and without PLE, the wire carries hidden states only (input ids ride the stage-local #61016 flow), and non-first ranks feed runner input ids to the decoder layers. Tests only |
 | 2 | upstream PR #58094, adopted: propagate rope `--hf-overrides` to the MTP draft config. Forwarding is gated to the MTP family: an independent draft model ships its own rope and target dicts must not resize it. Taken with two fixes: `PretrainedConfig` annotations renamed (NameError at import), and it forwards rope-keyed subsets rather than the full same-checkpoint dict our earlier local version used |
-| 3 | vocab-truncated MTP draft head: the drafter scores a ~40k-token head instead of the full 248k-row lm_head per draft step, +8.7% single-stream, verification and output quality untouched. Dual-head: eager mixed prefill windows draft with the full head, graphed uniform decode rounds keep the small one. Needs artifacts, build commands in checkpoint/README |
+| 3 | vocab-truncated MTP draft head: the drafter scores a ~40k-token head instead of the full 248k-row lm_head per draft step, +8.7% single-stream, verification and output quality untouched. Dual-head: eager mixed prefill windows draft with the full head, graphed uniform decode rounds keep the small one. Upstream #72846, carried by this base, already drops the drafter's own lm_head module and filters `lm_head.` and `model.embed_tokens.` at load, so that memory return is base behavior and our skip filter is belt-and-braces. Needs artifacts, build commands in checkpoint/README |
 | 4 | drop each consumed checkpoint shard from the Linux page cache (`VLLM_SAFETENSORS_DROP_CACHE=1`, set by the serve scripts), so the 173 GiB read-once load does not evict reusable cache at every boot; under PLE file serving (`disk_offload`, upstream since #59958) the drop is range-aware and spares table bytes |
 | 5 | Qwen4Exp PLE embedding honors fp8 n-gram tables inside compressed-tensors checkpoints: resolve the scheme (none -> unquantized, float8 -> fp8, else raise) instead of falling through to the Fp8Config-only gate |
 | 6 | opt-in int8 pipeline handoff (`VLLM_QWEN4EXP_PP_INT8_HOP=1`): the materialized 4-stream hyper-connection state (`hidden x hc_count` bf16, 42 MB per 2048-token chunk) crosses stages as per-token per-stream int8 plus fp32 scales, halving wire bytes on a link that is the prefill wall. Cold 1M TTFT 91.8 -> 79.9 s, 100/4 wall 386 -> 346 s, needles and acceptance clean; flag-off is byte-identical; a half-enabled pipeline raises instead of casting |
