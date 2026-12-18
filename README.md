@@ -4,11 +4,10 @@ Patches over vLLM mainline, running with uv venv.
 No bullshit slop-wall-of-text (almost...), no docker, no opaque scripts, no nonsense.
 The thing's basically debugging and optimizing itself, so expect some slop, but trying to avoid it as much as possible.
 
-Shipped-lane numbers are in [Throughput](#throughput). At the shipped chunk
-budget: cold 1M prefill 85.5 s TTFT, 11.6k tok/s, and 209-212 tok/s
-sustained single-stream decode at MTP-4 on fp8 KV, 2026-10-25.
-The same boot with `--max-num-batched-tokens 9728` runs 62.7 s, the fastest
-prefill measured on this box, and the shipped lane runs at that budget.
+Shipped-lane numbers are in [Throughput](#throughput). At the shipped 9728 chunk
+budget: cold 1M prefill 60.90 s TTFT, 12,330 tok/s on the wall divisor, and
+225.3 tok/s sustained single-stream decode at MTP-4 on fp8 KV (cert
+2026-12-18). That 60.90 s is the fastest cold 1M prefill measured on this box.
 
 - Box: 4x NVIDIA CMP 170HX (GA100, unlocked to 64 GB and 74 SM), one NUMA node,
   PLE n-gram table pinned in host RAM (upstream `disk_offload` can serve it
@@ -19,9 +18,9 @@ prefill measured on this box, and the shipped lane runs at that budget.
 - PCIe is the limit. Gen2, GPU1 at x16, GPU0/2/3 at x4, and `nvidia-smi topo -m`
   puts every pair at NODE distance. A ring is only as wide as its narrowest
   card, so budget about 2 GB/s between any two GPUs, not 8. NCCL needs
-  `NCCL_P2P_LEVEL=SYS` to use peer DMA here at all. At the previous base
-  70d00f8b31 the PP transport probe attempts copy engines first and declines
-  here because the GPUs are not all directly connected, so the boot logs NCCL.
+  `NCCL_P2P_LEVEL=SYS` to use peer DMA here at all. The PP transport probe
+  attempts copy engines first and declines here because the GPUs are not all
+  directly connected, so the boot logs `PP transport: NCCL`.
 - Checkpoint: [`Qwen/Qwen3.8-Flash-Next-FP8`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)
   (official FP8). The serve script pulls this tag by default. Override with
   `MODEL=/local/path`.
@@ -121,9 +120,11 @@ One service script, the shipped state:
 ```
 
 4x cards, PP=4, partition `13,12,12,11`, 1,000,000 context at static YaRN 4.0,
-MTP-4 draft depth, KV pool 5,107,462 (previous base 70d00f8b31) = 5.11x one
-full request on fp8 KV, five full 1M residents. Prefix it with `PROF=1` to
-arm the capped torch profiler for step-anatomy runs (benchmark/phase_probe.py).
+MTP-4 draft depth, KV pool 5,373,134 = 5.37x one full request on fp8 KV, five
+full 1M residents. `VLLM_USE_RUST_FRONTEND` is unset, resolves to `auto`, and the
+Rust server (`vllm-rs`) answers production, with the tool battery 18/18 twice on
+`qwen3_xml`. Prefix the script with `PROF=1` to arm the capped torch profiler for
+step-anatomy runs (benchmark/phase_probe.py).
 Retired configs are in [archive/](archive/README.md): the 3-card set, the
 262k and 512k lanes, and the rejected TP=4+EP trial, each with its tables.
 
@@ -161,13 +162,14 @@ The script sets:
 - W8A8 arms (patches 6-8) are OFF by default since 2026-10-26: elevated
   tool-call errors on live agent traffic prompted a rollback of draft, dense,
   gather-PLE, and MIN_M together. On 2026-10-30 the lane moved from the Rust
-  frontend to the Python one and the errors stopped; no recurrence since, so
-  the Rust frontend's tool/structured-output path is the working conclusion
-  and the per-lever bisect is dropped. The arms stay off as posture, not as
-  suspects. When on, the startup proof lines are `Dense bf16 linears
-  scored as W8A8 int8 via CUTLASS ... of 151 layers` and `MTP draft head
-  scores as W8A8 int8 via CUTLASS`; absence of the first line is how
-  a safe boot announces itself.
+  frontend to the Python one and the errors stopped, so the Rust frontend's
+  tool/structured-output path was the working conclusion and the per-lever
+  bisect was dropped. The 2026-12-18 cert ran the Rust frontend and read the
+  battery 18/18 twice, which does not support that conclusion. The arms stay
+  off as posture, not as suspects. When on, the startup proof lines are
+  `Dense bf16 linears scored as W8A8 int8 via CUTLASS ... of 151 layers` and
+  `MTP draft head scores as W8A8 int8 via CUTLASS`; absence of the first line is
+  how a safe boot announces itself.
 - `IKD=fp8` (the lab QSA index-cache A/B, `--attention-config
   '{"indexer_kv_dtype":"fp8"}'`) needs SM89 or newer at this base, since
   c1c04896c1 (#71748) rejects it below that, and these cards are SM80. The
@@ -175,11 +177,11 @@ The script sets:
 
 Startup checks for the YaRN lane:
 
-1. `Using max model len` prints twice at the previous base 70d00f8b31:
+1. `Using max model len` prints twice at this base:
    `1000000` for the target and `262144` for the `Qwen4ExpMTP` draft
    config. Both the shipped
    YaRN boot and an unscaled RoPE boot print that pair, so a smaller second
-   number no longer means the rope fix is missing. The drafter still has to
+   number does not mean the rope fix is missing. The drafter still has to
    end up inside the target window. When the draft value is below it,
    `vllm/config/speculative.py` prints `Overriding draft model
    max_position_embeddings from 262144 to the target model's max_model_len
@@ -195,8 +197,9 @@ Startup checks for the YaRN lane:
 
 ### Draft vocabulary head (patch 2)
 
-Patch 2 makes the MTP drafter score a small head instead of the 248k-row
-lm_head per draft step. The saving is ~9% single-stream. The patch keeps the
+Patch 2 makes the MTP drafter score a 49,508-row head instead of the 248k-row
+lm_head per draft step. The ~9% single-stream saving was measured on the earlier
+40,000-row head, so it needs a re-measure on this build. The patch keeps the
 full head in memory as well, and mixed prefill+decode windows (a stream
 joining or growing while others decode) draft with it, because that is where
 the small head loses acceptance: greedy short-tail 4-stream cells read 3.7-4.3
@@ -205,7 +208,7 @@ Uniform decode rounds replay the graphed small head and keep the win. Sampled
 corpus traffic shows no measurable effect either way. Artifact commands and
 the measured story: [checkpoint/README.md](checkpoint/README.md). The head
 engages only when the checkpoint directory carries the artifacts. Startup
-proof: `MTP drafter scores a 40000-token draft vocabulary`.
+proof: `MTP drafter scores a 49508-token draft vocabulary`.
 
 ## Prefix caching
 
@@ -352,7 +355,8 @@ reading any two rows as a comparison.
 | SHIP (2026-11-29 to 2026-12-03; container re-cert 2026-12-02 after the launcher lost and regained the appended 9728 flag): dev354+g1f79da8d6 certified (container build ef61e14032, same tree): base 1687c2e0aa, 9 patches, block pin armed (patch 9, `VLLM_MAMBA_CHECKPOINT_BLOCK_PIN=1` via serve, BLOCKPIN=0 opts out), Python frontend, 9728, retention 12928 on the 3232 scheduler grid (12928 is legal on both grids: with the pin the block is 3232, without it #65186's GDN prefill checkpoint grid LCMs the mamba page floor to 6464 in align mode with `--block-size` pinned, not the 2440ffc387 block-preference negotiation, which never runs with `--block-size`), pinned PLE, arms off, estimator + util 0.9453 (extensible OFF: VMM mapping cost ~10% decode), lattice default-on | 66.9 s (fastest logged), 3 cold cells | 13.7k cold, 14.7-14.8k n7 in-rate (lane best, new anchor) | cold sust median 208.1 (205-211, 211.2 single-draw best), acc 4.80, MATCH 100 x3 | n7 @660k: sust median ~815 (band 737-880, judge on >=2 draws), TTFT 261.6, match 95, in-rate 14.8k lane best; pool 5,340,298 (5.34x, five 1M residents); window 4.998 hardened-tool first run, race not recurring; container re-cert 2026-12-02: cold 13,611 / 67.5 s / sust 207, window 4.986, n7 sust 873+847 in band, pool 5,340,298, after the launcher lost and regained the appended 9728 flag |
 | same budget, lab int8 per-token-head KV, same salts | 65.5-65.8 s | 15.1k | 212 sust in clean cells, see dips note | not run |
 | SHIP (2026-12-03 to 2026-12-09 in container `qwen38-fn` at http://10.0.3.245:8000; self-restart + auto-rollback proven same night): dev95+gbb199515d certified: base 631cab71e6 (+215, zero-conflict 9-patch apply, tip bb199515da, tree c76a5004b9), block pin armed, Python frontend, 9728, retention 12928 on the 3232 grid (groups literal re-verified under #65510/#70838, new wording `kv cache group sizes (...)` no colon), pinned PLE, int8 hop, MTP-4, estimator + util 0.9453, extensible OFF | 66.9 s | 13,725 cold, 14,910/16,926 n7 in-rate (band widened 14.7-16.9k) | sust 207, acc 4.90, MATCH 100, bg 0 | n7 sust 921+905 median 913 = NEW BAND 880-935; window 4.941 (4.978/4.946/4.899, QSA 94e09ea83c/44693d5111 shaved tau ~0.05, WATCH next cycle); pool 5,340,298; grown 13-14 tok recompute, healthy |
-| = SHIP (live since 2026-12-09 in container `qwen38-fn` at http://10.0.3.245:8000): dev585+g903fcbead certified: base 70d00f8b31 (+490, 9 patches, three import-context conflicts resolved, one forced call `torch.accelerator.current_device_index()`, tip 903fcbeada, tree 09433612f0), block pin armed, Python frontend, 9728, retention 0 (upstream a5777563e9 bans a positive interval for Mamba; prefix reuse measured equal to 12928 on the same day), match unit 16, pinned PLE, int8 hop, MTP-4, estimator + util 0.9453, extensible OFF, PP transport NCCL with copy engines declining because the GPUs are not all directly connected | 66.5-66.6 s cold, 3 valid draws (180911, 180912 and fresh 181301) | 11,406-11,422 tok/s (wall divisor) †, about 1.7 % above the 631cab controls | sust 215-217, acc win 4.92-4.96, MATCH 100, bg 0, window MEAN 4.995 n=3, battery 18/18 x2, needles 9/9 | n7 807-865 sust, in-rate 13,329-13,477, TTFT 261.6-261.8, match 86-100, derived cycle 43.5 ms against the certified control median 44.0 ms at matched tokens per cycle, so unchanged; pool 5,107,462 (5.11x, five 1M residents, -4.4 % against the dev95 reading of 5,340,298, identical on two boots); one cold draw at salt 180910 read acc win 3.02 and its repeat 4.72, recorded content lottery on that salt; not covered: G7 flip and KL floors, mid-prompt divergence, long-decode session shape |
+| SHIP (2026-12-09 to 2026-12-18 in container `qwen38-fn` at http://10.0.3.245:8000): dev585+g903fcbead certified: base 70d00f8b31 (+490, 9 patches, three import-context conflicts resolved, one forced call `torch.accelerator.current_device_index()`, tip 903fcbeada, tree 09433612f0), block pin armed, Python frontend, 9728, retention 0 (upstream a5777563e9 bans a positive interval for Mamba; prefix reuse measured equal to 12928 on the same day), match unit 16, pinned PLE, int8 hop, MTP-4, estimator + util 0.9453, extensible OFF, PP transport NCCL with copy engines declining because the GPUs are not all directly connected | 66.5-66.6 s cold, 3 valid draws (180911, 180912 and fresh 181301) | 11,406-11,422 tok/s (wall divisor) †, about 1.7 % above the 631cab controls | sust 215-217, acc win 4.92-4.96, MATCH 100, bg 0, window MEAN 4.995 n=3, battery 18/18 x2, needles 9/9 | n7 807-865 sust, in-rate 13,329-13,477, TTFT 261.6-261.8, match 86-100, derived cycle 43.5 ms against the certified control median 44.0 ms at matched tokens per cycle, so unchanged; pool 5,107,462 (5.11x, five 1M residents, -4.4 % against the dev95 reading of 5,340,298, identical on two boots); one cold draw at salt 180910 read acc win 3.02 and its repeat 4.72, recorded content lottery on that salt; not covered: G7 flip and KL floors, mid-prompt divergence, long-decode session shape |
+| = SHIP (live since 2026-12-18 in container `qwen38-fn` at http://10.0.3.245:8000; booted after a forced wheel reinstall, the failed restore install of the same morning left the served tree mixed): dev331+ge814cd0a2 certified: base 254f5daec0 (+783, 9 patches, patch 2 the only range-diff delta, tip e814cd0a26, tree 286b4172a7), block pin armed, Rust frontend (`VLLM_USE_RUST_FRONTEND` unset, resolving to auto), 9728, retention 0, match unit 16, pinned PLE, int8 hop, MTP-4, estimator + util 0.9453, extensible OFF, GDN prefill on FlashInfer with head_k_dim 128, draft vocabulary 49,508 rows, PP transport NCCL with copy engines declining because the GPUs are not all directly connected | 60.90 s cold median of 3 (300101, 300201, 300301), same-salt repeat 60.78 s | 12,330 tok/s median (wall divisor) †, 8.0 to 8.1 % above the dev585 controls | sust median 225.3, acc win 4.97-5.00 over the four usable draws, window MEAN 4.950 n=3 against record 4.995 and floor 4.90, battery 18/18 x2 on qwen3_xml, needles 9/9 with grown recompute 14 and 2902 | n7 fresh-salt pair 300551 and 301001: plateau cycle 40.38 and 39.51 ms at 34.0 and 34.1 tok/cycle against the control median 44.0 ms, about 7-9 % faster cadence once cycle ms is normalized to tokens per cycle, raw 8.2 and 10.2 %; sust 892.1 and 905.7, in-rate 14,473.6 and 14,511.4, TTFT 239.5 and 244.8, those three columns reporting only; pool 5,373,134 (5.37x, five 1M residents), groups (3232, 3232, 3232, 3232, 8, 3232), lcm block sizes 3232; per-position survival 0.865, 0.766, 0.628, 0.550; the cert's cold acc-win REGRESSION line is void, its 3.33 draw read 4.97 on a same-salt repeat; not covered: G7 flip and KL floors, mid-prompt divergence, long-decode session shape |
 
 - The sustained figure is a 1.5 s peak that typically lands in the wind-down
   of the run. Compare grids on wall or out tok/s. Full grids, repeat runs and
@@ -360,7 +364,9 @@ reading any two rows as a comparison.
 - Cold TTFT stepped down with successive bases at the same 9728 config:
   62.6-62.9 s (2026-10-26, base 4bceda5dbf), 66.0-66.3 s (2026-10-27,
   5c1eb11cb3), 69.2-69.5 s (2026-10-30 on, 8084f0624d and 28dd9c36b5),
-  repeated cells at every step. Chunk budget, util, estimator mode and the
+  repeated cells at every step. The two later bases moved it the other way:
+  66.5-66.6 s (2026-12-09, 70d00f8b31) and 60.90 s (2026-12-18, 254f5daec0).
+  Chunk budget, util, estimator mode and the
   tie/arms envs have each been probed and returned; the drift tracks the
   base. Not chased, recorded so the next reader does not re-derive it.
 - The fp8 pair that read as the lane's central trade (about 10% of cold prefill
@@ -401,11 +407,11 @@ reading any two rows as a comparison.
   GEMM traffic at the measured 580-790 GB/s solo band and the rest in
   per-layer state machinery and glue. The visible NCCL time is structural PP
   bubble that only concurrency reclaims. What remains: batch residency (five
-  full streams fit at 1M on the shipped pool of 5,107,462 = 5.11x, previous
-  base 70d00f8b31), fewer bytes, or a different checkpoint.
-- MTP acceptance: 4.75-4.9 mean length at MTP-4 on pinned salt, 3.7-4.0 at
-  MTP-3, stable to full 1M depth. Acceptance that decays with depth is the
-  symptom to watch, and at this base the boot log no longer distinguishes it,
+  full streams fit at 1M on the shipped pool of 5,373,134 = 5.37x), fewer
+  bytes, or a different checkpoint.
+- MTP acceptance: window MEAN 4.950 at MTP-4 on pinned salt, floor 4.90,
+  3.7-4.0 at MTP-3, stable to full 1M depth. Acceptance decaying with depth is
+  the symptom to watch, and this base's boot log does not distinguish it,
   so the accept window at depth decides. Cell-to-cell scatter on rotating
   prompts is the content lottery at depth 4+. Pin `--salt` for comparisons and
   rotate it for ranges.
@@ -454,11 +460,11 @@ about one position in 130 moves because of the quantization. Full tables:
 | # | does |
 |---|---|
 | 1 | Regression guards for the PP+PLE+MTP contracts #60234 merged without tests: the drafter drafts on the last rank, PP is accepted with and without PLE, the wire carries hidden states only (input ids ride the stage-local #61016 flow), and non-first ranks feed runner input ids to the decoder layers. Tests only |
-| 2 | vocab-truncated MTP draft head: the drafter scores a ~40k-token head instead of the full 248k-row lm_head per draft step, +8.7% single-stream, verification and output quality untouched. Dual-head: eager mixed prefill windows draft with the full head, graphed uniform decode rounds keep the small one. Upstream #72846, carried by this base, already drops the drafter's own lm_head module and filters `lm_head.` and `model.embed_tokens.` at load, so that memory return is base behavior and our skip filter is belt-and-braces. Needs artifacts, build commands in checkpoint/README |
+| 2 | vocab-truncated MTP draft head: the drafter scores a 49,508-row head instead of the full 248k-row lm_head per draft step, +8.7% single-stream, an edge measured on the earlier 40,000-row head and due a re-measure. Verification and output quality untouched. Dual-head: eager mixed prefill windows draft with the full head, graphed uniform decode rounds keep the small one. Upstream #72846, carried by this base, already drops the drafter's own lm_head module and filters `lm_head.` and `model.embed_tokens.` at load, so that memory return is base behavior and our skip filter is belt-and-braces. Needs artifacts, build commands in checkpoint/README |
 | 3 | drop each consumed checkpoint shard from the Linux page cache (`VLLM_SAFETENSORS_DROP_CACHE=1`, set by the serve scripts), so the 173 GiB read-once load does not evict reusable cache at every boot; under PLE file serving (`disk_offload`, upstream since #59958) the drop is range-aware and spares table bytes |
 | 4 | Qwen4Exp PLE embedding honors fp8 n-gram tables inside compressed-tensors checkpoints: resolve the scheme (none -> unquantized, float8 -> fp8, else raise) instead of falling through to the Fp8Config-only gate |
 | 5 | opt-in int8 pipeline handoff (`VLLM_QWEN4EXP_PP_INT8_HOP=1`): the materialized 4-stream hyper-connection state (`hidden x hc_count` bf16, 42 MB per 2048-token chunk) crosses stages as per-token per-stream int8 plus fp32 scales, halving wire bytes on a link that is the prefill wall. Cold 1M TTFT 91.8 -> 79.9 s, 100/4 wall 386 -> 346 s, needles and acceptance clean; flag-off is byte-identical; a half-enabled pipeline raises instead of casting |
-| 6 | opt-in `VLLM_QWEN4EXP_DRAFT_W8A8=1`: the 40k MTP draft head scores as per-channel int8 (dynamic per-token activation quant + `cutlass_scaled_mm`) instead of a bf16 GEMM. sm_80 int8 tensor cores run at twice the bf16 rate, and CUTLASS beat the bf16 head at every decode-M point benched (1.39-1.67x, quant cost free). The verifier never sees it: teacher-forced logprob captures differ below the boot's own noise floor, and the Boot-A battery was quality-neutral |
+| 6 | opt-in `VLLM_QWEN4EXP_DRAFT_W8A8=1`: the 49,508-row MTP draft head scores as per-channel int8 (dynamic per-token activation quant + `cutlass_scaled_mm`) instead of a bf16 GEMM. sm_80 int8 tensor cores run at twice the bf16 rate, and CUTLASS beat the bf16 head at every decode-M point benched (1.39-1.67x, quant cost free). The verifier never sees it: teacher-forced logprob captures differ below the boot's own noise floor, and the Boot-A battery was quality-neutral |
 | 7 | opt-in `VLLM_QWEN4EXP_DENSE_W8A8=1`: the shipped FP8 checkpoint keeps all dense linears (attention qkv/o, GDN projections, shared MLP) in BF16, only routed experts are FP8, so this claims those `UnquantizedLinearMethod` layers and scores prefill-sized batches (M>=512) as W8A8 int8 via CUTLASS. Decode stays bf16 and inside the captured graphs; the int8 copy lives next to the weight (pool -2.5%). Cold 1M TTFT 90.4 -> 85.4 s, 100/4 in_tps +6% at a quarter of the old spread, quality gates (needles, accept-window, corpus floors) clean in two battery sessions. Rolled back from the default 2026-10-26 on production tool-call errors; the gates listed never covered qwen3_xml validity, and as a verifier-side change this is the bisect's lead |
 | 8 | opt-in `VLLM_QWEN4EXP_DENSE_W8A8_MIN_M` (default 512, unset behaviour): lowers patch 7's batch floor so the int8 arm also serves the captured decode buckets, and stamps the floor at enable time so the branch a graph captures is fixed before capture. Measured under graph replay at the production layout, M=5 is 1.19-1.50x over the bf16 GEMM on the five large dense shapes; live it lands as 3-5% single-stream decode (step 23.94 -> 22.79 ms, win avg 192.6 -> 200.6 over three salts), because the arm claims 36 of 138 linears, not the whole `gemm-bf16` category, and each claimed GEMM pays its own activation quant. Quality at the floor: cross-arm values 9.46-9.72% flips against 8.98-9.24% floors, acceptance unchanged, needles clean; pool -0.12% |
 | 9 | opt-in `VLLM_MAMBA_CHECKPOINT_BLOCK_PIN=1` (off in code, set by the serve scripts): declines a Mamba checkpoint grid that would grow the KV block. #65186 gave the Triton/FLA GDN prefill a 64-token checkpoint alignment, and the hybrid block planner LCMs that grid into the block, so the 3232 the fp8 page floor gives becomes 6464. With the pin the platform declines the grid, the layers stop exporting internal checkpoints, the scheduler block stays 3232, and the 9728 chunk ends land on it, so grown turns resume fine-grained. Unset leaves every other configuration untouched, including the upstream tests that guard the grid |

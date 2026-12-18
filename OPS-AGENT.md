@@ -31,10 +31,24 @@ Production: vLLM Qwen3.8-Flash-Next-FP8, 1M ctx, PP=4/TP=1/MTP-4 on 4x CMP 170HX
   `--wheel` takes the base COMMIT SHA, not a URL) -> stop -> wait GPU release ->
   `reset-failed` -> start -> health poll -> promote `last_good`, or auto-rollback to
   `last_good`. Boot is 180-300 s; use `--timeout 900`.
+- **Text file busy**: `deploy` installs the wheel BEFORE it stops the unit, so on a base whose
+  frontend is the Rust binary the live `vllm/vllm/vllm-rs` is held open and the install dies with
+  `OSError: [Errno 26] Text file busy`. Sequence for any wheel install from a running
+  rust-frontend boot: `stop`, then `deploy <sha> --wheel <base>`, fired detached.
+- **Install-state trap**: the install decision is a string compare of `--wheel` against
+  `state/installed_wheel` and never inspects an artifact, and `state/installed_wheel` is written
+  only on install success. A failed install therefore leaves the file naming a wheel whose bytes
+  are partly on disk, and every later deploy with that same `--wheel` silently installs nothing
+  while git still reads zero dirty, because `*.so`, `vllm-rs`, `vllm/_version.py` and
+  `*.egg-info` are all gitignored. Recovery: remove `state/installed_wheel`, the CLI then falls
+  back to `BASE_WHEEL` and reinstalls. Proof an install really ran is the banner line and the
+  `.so` and `vllm-rs` mtimes, never the state file.
 - **Promotion trap**: any healthy deploy OVERWRITES `last_good`. To return to a
   previous state, `deploy <old-sha>` - never `rollback` (that re-deploys whatever is
   `last_good` now). Capture `cat state/last_good` before campaigns. Restore path to
-  the previous ship: `qwen38-fn deploy bb199515da --wheel 631cab71e6`.
+  the previous ship: `qwen38-fn stop`, then `qwen38-fn deploy 903fcbeada --wheel
+  70d00f8b312e`. The stop comes first, because the live boot runs the Rust frontend
+  and holds `vllm/vllm/vllm-rs` open against any wheel install.
 - Boot policy (owner decision 2026-12-03): the unit is DISABLED at container boot on
   purpose. After a server reboot the stack stays DOWN until the owner starts it.
   Never `systemctl --user enable`.
@@ -59,14 +73,19 @@ Flash Next and belongs only to qwen3.8. qwen38-fn's CLI and unit are unchanged.
 
 ## Boot verification after every restart
 Scope to after the last banner in `current.log`. Check: version banner matches the
-deployed tree (`devNNN+g<sha>`; note `_version.py` only updates on a WHEEL install -
-pure-python deploys keep the old banner, so trust the deploy log `HEAD/tree` lines
-for provenance); `max_num_batched_tokens': 9728`; `Setting attention block size to
-3232`; `kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)` (no colon after
-'sizes' on dev95+); `GPU KV cache size: 5,107,462` (printed identically on two
-boots of the current tree; 5,340,298 was the previous ship);
-`speculative_config` matches intent; ERROR count 0; `state/last_good` updated (or
-unchanged on rollback).
+deployed tree (`devNNN+g<sha>`, and `0.36.0rc1.dev331+ge814cd0a2` on the shipped
+lane; note `_version.py` only updates on a WHEEL install - pure-python deploys keep
+the old banner, so trust the deploy log `HEAD/tree` lines for provenance);
+`max_num_batched_tokens': 9728`; `Setting attention block size to 3232` on all four
+workers; `kv cache group sizes (3232, 3232, 3232, 3232, 8, 3232)` (no colon after
+'sizes' on dev95+); `kv lcm block sizes 3232`; `'block_size': 1616`;
+`'prefix_match_unit': 16`; `'num_speculative_tokens': 4` for MTP-4;
+`GPU KV cache size: 5,373,134` with `Maximum concurrency for 1,000,000 tokens per
+request: 5.37x` (`GPU KV cache size: 5,107,462` was the previous base 70d00f8b31, so
+do not gate on it); `PP transport: NCCL` with the copy-engine decline;
+`Launching Rust frontend:` present with no `Frontend selection:` line;
+`speculative_config` matches intent; ERROR count 0; tool-call battery 18 of 18;
+`state/last_good` updated (or unchanged on rollback).
 
 ## THE RULE (why agents die here)
 This endpoint serves the reasoning of every agent working on it. Consequences:
@@ -145,20 +164,30 @@ must continue.
 - Local `[python3] <defunct>` zombies under searx (pid 213 tree) are unrelated
   plumbing noise; do not chase them for stack incidents.
 
-## Numbers of record (dev585+g903fcbead cert, 2026-12-09, tree 09433612f0)
-Cold 988k (fills 100, conc 1, decode 4096, cooldown 60, warmup): TTFT 66.5-66.6 s,
-in-rate 11,406-11,422 on the wall divisor, sust 215-217, acc win 4.92-4.96, match
-100, bg 0, preempts 0. Window MEAN 4.995 over 3 trials, floor 4.90. Tool-call
-battery prints 18 cases over nine families, 18 of 18 twice (27 of 27 is a superseded
-battery revision). Needles 9 of 9; grown turns recompute 13-18 tokens on an
-unpressured pool. n7 (fills 67, conc 7, decode 4096): sust 807-865 and in-rate
-13,329-13,477, TTFT 261.6-261.8, and those columns are lottery dominated, so they
-are reporting only. The old bands 880-935 sustained and 14.7-16.9k in-rate rest on
-two draws with no qualifying plateau window and are not gates. Judge n7 on plateau
-cycle ms at matched tokens per cycle: the certified controls on the previous tree
-read 42.3-46.8 ms at 34.1-34.9 tokens per cycle with sust 784-880, and this tree
-derives 43.5 against their median 44.0, so unchanged. Pool 5,107,462. PP transport
-still logs `PP transport: NCCL` (copy engines decline: GPUs not all directly
-connected). Power: 200 W hard contract
+## Numbers of record (dev331+ge814cd0a2 cert, 2026-12-18, tree 286b4172a7)
+Cold 988k (fills 100, conc 1, decode 4096, cooldown 60, warmup): TTFT median
+60.90 s, in-rate median 12,330 on the wall divisor, sust median 225.3, acc win
+4.97-5.00 over the four usable draws, match 100, bg 0, preempts 0. Window MEAN
+4.950 over 3 trials, record 4.995, floor 4.90. Tool-call battery prints 18 cases
+over nine families, 18 of 18 twice on the Rust frontend with the qwen3_xml parser
+(27 of 27 is a superseded battery revision). Needles 9 of 9; grown turns recompute
+14 and 2902 tokens on an unpressured pool. n7 (fills 67, conc 7, decode 4096):
+sust 892.1 and 905.7, in-rate 14,473.6 and 14,511.4, TTFT 239.5 and 244.8, and
+those columns are lottery dominated, so they are reporting only. The old bands
+880-935 sustained and 14.7-16.9k in-rate rest on two draws with no qualifying
+plateau window and are not gates. Judge n7 on plateau cycle ms at matched tokens
+per cycle: the certified controls on the previous tree read 42.3-46.8 ms at
+34.1-34.9 tokens per cycle with sust 784-880, and this tree reads 40.38 and
+39.51 ms at 34.0 and 34.1 tokens per cycle, about 7-9 % faster cadence once cycle
+ms is normalized to tokens per cycle. The raw division against the median 44.0
+gives 8.2 and 10.2 %, and roughly 1 to 2 points of that is mechanical because both
+draws sit at or below the band floor. Pool 5,373,134 at 5.37x. PP transport
+logs `PP transport: NCCL` (copy engines decline: GPUs not all directly
+connected). Draft vocabulary 49,508 rows. GDN prefill runs on FlashInfer at
+head_k_dim 128. Per-position survival 0.865, 0.766, 0.628, 0.550, cumulative since
+boot across every shape on it, so a starting literal with no comparison attached.
+Model load per stage PP0 34.18 GiB, PP1 and PP2 30.41 GiB, PP3 33.36 GiB; the host
+PLE table shows as a 50,000,240 kB anonymous mapping on PP0 against 95 to 104 MB on
+the other three. Power: 200 W hard contract
 (SwPowerCap + SM ~1215-1305 MHz under load is NORMAL; never chase clocks for prefill
 variance - it cost a whole evening chasing nothing once).
