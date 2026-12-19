@@ -17,14 +17,18 @@ partition and utilisation. E3 is Q1, the truncated draft head.
 | item | reboots | minutes |
 |---|---|---|
 | Phase A, control cells on the live boot, no reboot | 0 | 14 |
-| E1 extensible KV cache re-test (`0042-extensible-kv.sh`) | 2 | 29 |
+| E1 extensible KV cache re-test (`0042-extensible-kv.sh`) | 2 | 29 (measured 25 on 2026-12-19) |
 | E2 PP partition (`0042-pp-partition.sh`) | 2 | 21 |
 | E3 draft head A/B (`0042-draft-head-ab.sh`) | 2 | 36 |
 | planned total | 6 | 100 |
 | worst case, one cold redraw (5) and one n7 redraw (9) on E1, one redraw boot (19), two extra accept-window attempts (30) and one failed gate boot (9) on E3 | 10 | 181 |
 
 E1's 29 minutes are 7 for the out boot, 2 for reads, 12 for the two cells, and 8 for
-the restore boot with its assertions. E2's 21 are 7 for the out boot, 2 for reads, 5
+the restore boot with its assertions. Measured 2026-12-19: the campaign ran 1526 s, 25
+minutes 26 s, and that single campaign carried Phase A's control cells as well, so the
+claim to check is 29 + 14 = 43 planned against 25 measured, 18 minutes under, and 43 is
+also E1's own worst case with both redraw slots fired. No estimate of 45 minutes for E1
+appears anywhere in this plan. E2's 21 are 7 for the out boot, 2 for reads, 5
 for the sanity draw, and 7 for the restore boot. Phase A is a 4 minute cold draw, an
 8 minute n7 draw, and 2 minutes of gate overhead. E3's 36 minutes are 2 for phase 0,
 8 for the arm B boot with its assertions, 5 for the cold cell, 9 for the n7 cell, 3 for
@@ -304,6 +308,18 @@ Guessed, stated as guesses:
 
 ## E1, re-test the extensible KV cache. Funded, 2 reboots
 
+RUN 2026-12-19, CLOSED, outcome SUPERSEDES the pass question below. The virtual-memory path
+runs on these cards, proven by `Extended KV cache to 1784 blocks` on all four ranks with
+`Memory after warmup:` on all four and no refusal, no fallback and no remap line. At shipped
+util it buys no capacity, pool `5,325,373 - 5,373,134 = -47,761` tokens, `-47,761 / 5,373,134
+* 100 = -0.89 percent`, so both capacity bars read NO, and it costs decode, cold sustained
+`226.47` against `202.24`, `(202.24 - 226.47) / 226.47 * 100 = -10.70 percent` at matched
+acceptance, against a bar at `225.3 * 0.98 = 220.8`. Cadence is a non-result, `+5.75 percent`
+derived from the rate, under the 7.0 percent one-draw floor and off the control tok/cycle band.
+The result reproduces November on a second independent basis. The lane keeps the allocator OFF
+and `EXT_KV=1` stays as the probe hook. The hypothesis, the bars and the boot-read list below
+stay as written pre-run. Record: `experiments/0042-extensible-kv.md`.
+
 Hypothesis. On this base, with everything else as shipped and
 `--gpu-memory-utilization 0.9453` held fixed, the extensible allocator gives a pool
 within 1 percent of 5,373,134 tokens or larger, and does not cost more than 2 percent
@@ -348,9 +364,13 @@ same salts on the ON boot. Reuse across a reboot is deliberate: the prefix cache
 with the boot, so the same salt is cold on both, and OPS-AGENT's cross-boot rule
 names the same salt on another boot as a valid comparison.
 
-- cold: 301101 (control on pid 14347, repeat on the ON boot). Redraw slot 301201.
-- n7: 301401 (same pairing). Redraw slot 301501.
-All above the spent ceiling 301010. Spacing inside a boot is 300 or more.
+- cold: 303401 (control on the live shipped boot, repeat on the ON boot). Redraw slot 303501.
+- n7: 303701 (same pairing). Redraw slot 303801.
+Revised 2026-12-19 before any fire. The salts written above, 301101 and 301401, are spent:
+the 2026-12-18 runs fired 301001 and 302101 and 303101, and OPS-AGENT puts the same-boot
+floor at 100 above the 24 h maximum because `bench.py` stream seeds span about 100, so
+301101 sits inside the span of a salt already used. The spent ceiling is now 303101, fired
+by E2, with 303301 held as E2's unused redraw slot. Spacing inside a boot stays at 300.
 
 Boot-time reads on the ON boot, all before any cell:
 
@@ -358,6 +378,21 @@ Boot-time reads on the ON boot, all before any cell:
 - `Extended KV cache to N blocks`, `Remapping the KV cache`, `Extensible KV cache off`,
   `VMM`, `granule`, `IMEX`, `withholds memory`, and the platform floor line. Any one
   of them is a datum about which path ran.
+  Amended 2026-12-19 by the pre-fire audit. Of that list only the first three exist as log
+  text on this commit. `withholds memory` is not a string anywhere in the tree. No log line
+  prints `VMM` or `granule`, and the 2 MiB floor is a code constant at
+  `utils/extensible_tensor.py:25`, so neither is an observable. Both `IMEX` lines,
+  `Extensible KV cache off:` at `config/vllm.py:3756` and the `No IMEX channel:` warning at
+  `:3765`, need `EXPORTS_FABRIC` in the KV-cache access set, which a lane with no KV connector
+  does not have, so they cannot fire here. The platform floor line
+  `KV cache sizing keeps` is printed only when extensible is OFF and only when the floor
+  exceeds the profiled headroom, and it occurs zero times in the 372 MB capture, so its
+  absence proves nothing on either arm. What the corrected script reads instead is the
+  executor warning `Disabling the extensible KV cache:`, the worker line `Memory after
+  warmup:`, the `caps this instance at` warning that the 0.9453 util can raise on the extensible
+  path, `Extended KV cache to`, `Remapping the KV cache from`, and the FABRIC decline warning
+  at `utils/vmm_driver.py:416`, each with a line count and an explicit ABSENT when it is not
+  there.
 - `Setting attention block size to 3232` count, `kv cache group sizes`, `kv lcm block
   sizes`. These must read exactly as shipped. If the geometry moved, the pool number
   is not comparable and the campaign voids itself rather than reporting a delta.
@@ -390,6 +425,72 @@ Negative result path. If VMM is refused on this driver, or the pool lands under
 owed on this axis. That outcome closes a question that has been re-asked at every
 rebase since 2026-11-03, and it costs one pair of reboots. It also settles whether the
 upstream default is reachable on this hardware at all, which nobody has proved.
+
+Bars and gates as carried by the corrected script, declared 2026-12-19, before any fire. The
+audit was offline against `experiments/evidence-1218/` and `/tmp/probe-1218/`, 24 captured boot
+windows of 372 MB, 10 captured cell logs, 37 captured cell JSONs, one captured
+`cache_config_info` body, and the source at commit `e814cd0a26`.
+
+1. Item 1 stands. The capacity bar is `5,373,134 * 1.01 = 5,426,865` tokens, and 6,000,000
+   admits a sixth 1M resident. The pool is not a timing column, so the bar is resolvable at
+   one boot. Geometry must read flat on both boots, group sizes `(3232, 3232, 3232, 3232, 8,
+   3232)`, `kv lcm block sizes 3232`, `block_size="3232"`, util 0.9453, or the pool delta
+   means nothing and the campaign voids itself.
+2. Item 2 stands as a bar, and gains a resolution rule. The sustained column is not
+   resolvable at one draw per arm: across the captured cold draws at matched acceptance,
+   4.97 to 5.00, sustained spans 222.15 to 227.95 on a median of 225.71, which is
+   `(227.95 - 222.15) / 225.71 * 100 = 5.80 / 225.71 * 100 = 2.57 percent`, and OPS-AGENT puts
+   one draw's floor at about 7 percent. A gap under 7 percent prints NOT-RESOLVED and is not
+   evidence for flipping a shipped default. A gap over 7 percent is a read, and the November
+   reading, `(209.25 - 187.1) / 209.25 * 100 = 22.15 / 209.25 * 100 = 10.6 percent`, is that
+   size. TTFT is the exception and carries the real decode bar: across the same captured draws
+   it spans 60.65 to 61.10 on a median of 60.90, which is
+   `(61.10 - 60.65) / 60.90 * 100 = 0.45 / 60.90 * 100 = 0.74 percent`, so the
+   `60.90 * 1.02 = 62.12 s` bar sits above the draw-to-draw noise and one draw can decide it.
+3. Item 3 is withdrawn and replaced. No bar is declared on n7 cadence at one draw per arm. On
+   this base `cycle_int_ms` is null in all 37 captured cell JSONs with basis
+   `no-cycle-interval`, because the counter the direct instrument needs is not published, so
+   the cycle figure is derived: `1000 * tokens-per-cycle / median window rate`. Its per-token
+   normalisation is `(1000 * tpc / rate) / tpc = 1000 / rate`, the reciprocal of the rate, so
+   it is not a cost. The 2 percent the old item asked for is below both the 7 percent
+   one-draw floor and the 2.178 percent boot term the crossed run measured,
+   `(0.545 + 2.129 + 4.401 + 1.637) / 4 = 8.712 / 4 = 2.178 percent`, and this design gives
+   each arm one boot, so an arm difference cannot be separated from a boot difference at all.
+   The column prints acceptance, tokens per cycle, median window rate, the derived figure with
+   its operands, and the guard state, as one draw, and decides nothing but a gross change.
+4. Item 4 stands, and the block count now has a metric cross-check, `num_gpu_blocks` and
+   `kv_cache_size_tokens` from `vllm:cache_config_info`.
+5. New gate, before any cell. The arm of a boot is proven from the resolved
+   `enable_extensible_kv_cache` label on `/metrics`, not from a log string. The label is
+   present on both arms, verified against the 2026-12-18 capture and the verbatim
+   2026-12-02 dump. The boot-log dump `'enable_extensible_kv_cache': False` exists only where
+   False is non-default, so on the ON arm the key is absent from the dump and absence there
+   proves nothing. Four readings place a boot: the label, the executor warning `Disabling the
+   extensible KV cache:` from `executor/abstract.py:176`, whether `EXT_KV` is in the serving
+   tree at depth 0 and 1, and the window itself. The states are ON, OFF_FORCED_VMM,
+   OFF_UNTOGGLED and OFF_SILENT. `EXT_KV=1` leaves the flag unset rather than passing
+   `--enable-extensible-kv-cache`, so config resolution decides, and it can decline with no
+   log line at all when `kv_cache_host_pinned` is set. Cells fire only on ON. A boot reading
+   OFF_FORCED_VMM is the answer to the hardware question and costs no cell, because that boot
+   is the shipped configuration and a draw on it is a duplicate control.
+6. New gate, before any reboot. Phase 0 refuses a lane carrying a leftover drop-in, a
+   `DropInPaths` entry that is not exactly this run's file, E2's staged serve copy at
+   `logs/0042-serve-4x-1m.sh.repo`, or E3's renamed draft artifact. As of this audit the
+   staged serve copy is present on the box, so the first fire will refuse until it is archived.
+7. Gates replaced after the audit. The retention check moves to the `cache_config_info` label,
+   because `'prefix_cache_retention_interval': 0` occurs zero times in the 372 MB capture: the
+   serve script's 0 equals the vLLM default and the log dumps non-default args only. The
+   shipped-state check on the int8 arms moves from the string `as W8A8 int8`, which occurs zero
+   times in the same capture and so could never fire, to a `VLLM_QWEN4EXP_{DRAFT,DENSE}_W8A8`
+   read of the serving tree. That read is at the MainPID and direct-children level, because in
+   the captured process tree the four worker processes carry `VLLM_USE_RUST_FRONTEND` and
+   nothing else: `MODEL`, `VLLM_PP_LAYER_PARTITION`, `VLLM_QWEN4EXP_DRAFT_W8A8` and `EXT_KV`
+   are on 3 of 3 depth-0/1 processes and 0 of 4 workers, and `VLLM_USE_RUST_FRONTEND` is on 4
+   of 4 workers. A depth-2 read therefore returns an empty signature, an empty signature
+   compares equal to a later empty signature, and the shipped-state assertion would have passed
+   on a contaminated boot. Absence is recorded as `KEY=<absent>`, an empty baseline is itself a
+   refusal, and `tail_match_frac` is reported but is not a validity gate, because across the 21
+   captured n7 draws it never reaches 1.0 and its maximum is 0.9563.
 
 ## E2, do 13,12,12,11 and 0.9453 still deserve to be the values. Funded, 2 reboots
 
