@@ -436,7 +436,7 @@ memory`. There is no per-stage available-memory line at INFO, so E2 records one 
 number per boot and does not claim four. The split each rank holds is read from the four
 worker environments.
 
-Cell. One cold draw at salt 301301, sanity only, report-only. The gate is a boot-time
+Cell. One cold draw at salt 303101, sanity only, report-only. The gate is a boot-time
 number, so E2 spends no benchmark lottery.
 
 Boot gates after the candidate reboot, all mandatory: HEAD `e814cd0a26`, tree
@@ -644,9 +644,10 @@ Both scripts follow that shape, each in the way its variable allows.
 
 - Whether VMM works on the CMP 170HX patched driver. Only a boot answers it. E1 answers
   it as a side effect.
-- Which PP stage binds the pool on the shipped lane. E2 measures the split. Nothing
-  offline can, because the per-stage numbers are DEBUG-only and the INFO line is a
-  single rank's `info_once`.
+- Which PP stage binds the pool on the shipped lane. E2 settles it indirectly and the
+  reading points at PP3, the last stage (`benchmark/experiments/0042-pp-partition.md`).
+  A direct read still needs DEBUG logging, because the per-stage numbers are
+  DEBUG-only and the INFO line is a single rank's `info_once`.
 - Whether cards 0 and 1 map to PP0 and PP1. The load lines give pids and ranks, but I
   did not read the device assignment, so card to rank is assumed. One `nvidia-smi`
   `--query-compute-apps` read on the next box call closes it, and E2 records it.
@@ -845,7 +846,9 @@ Pass thresholds, fixed before the run and written here so no reading is fitted a
 
 Pool is reporting only, and the expected reading is flat. Arm B adds 1,017,917,440 B =
 0.948 GiB of residency on the stage that holds the drafter. October's paired read left the
-pool line unchanged, because stage 0 binds the pool and the drafter sits on the last stage.
+pool line unchanged, and stage 0 binding is not the reason: E2 infers the last stage as
+the binder (`benchmark/experiments/0042-pp-partition.md`), and E3's own pair moves the pool
+50,746 tokens between arms on this tree (`benchmark/experiments/0042-draft-head-ab.md`).
 If the pool does move, the size of it: 1,017,917,440 B / 4,260 B per token = 238,948 tokens,
 which is 238,948 / 5,373,134 = 4.45 percent. The 4,260 B per token figure is inferred from
 one rank's `Available KV cache memory` display value, so treat the product as an order of

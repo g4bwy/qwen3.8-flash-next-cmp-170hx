@@ -43,14 +43,12 @@ set -euo pipefail
 
 export CUDA_VISIBLE_DEVICES=0,2,3,1
 
-# The KV pool caps at min_r (rank KV bytes / rank layer count), and a
-# rank's KV bytes shrink as its layer count grows. PLE no longer
-# constrains the split: patch 2 (upstream PR #56444) is pipeline-rank-free. Measured
-# at 1M (boot-4x-1m.log): 12,12,12,12 pools 2,541,795 tokens / 2.54x;
-# 13,12,12,11 pools 2,595,975 / 2.60x (+2.1%). The extra layer costs
-# rank 0 2.53 GiB of weights while rank 3, which also carries the MTP
-# drafter, gives the same back and gains the room. Rank 0 is now the
-# binding stage, so a second shifted layer has nowhere useful to go.
+# Per benchmark/experiments/0042-pp-partition.md, measured on tree
+# 286b4172a7: shipped 13,12,12,11 beats 12,12,12,12 by 10.83% of pool. Rank
+# 0 gained free memory while the pool shrank, which rules rank 0 out, so the
+# last stage binds. Inference: per-stage memory is DEBUG-only. PLE constrains
+# nothing further: ple_layer_ids is 1-based, so its one table is decoder layer 0
+# (vllm/models/qwen4_exp/nvidia/model.py:290) and no check counts PLE per stage.
 export VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-13,12,12,11}"
 # P2P works on these cards (CUMEM, driver-granted) and wins 2-8% per hop
 # between two idle GPUs - but on the real PP=4 boot it measured SLOWER:

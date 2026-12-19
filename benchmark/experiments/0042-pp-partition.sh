@@ -56,7 +56,7 @@ EXP_BANNER='version 0.36.0rc1.dev331+ge814cd0a2'
 # sicko:keep window, so a clean lane can legitimately carry either one, and the restore
 # sicko:keep target is the bytes this run found, recorded at sync time.
 EXP_SERVE_SHA=82d9ff4fdf713ae3f4b11d9d411a6c983adbb9a9e22ad511049401445460a2e0
-REPO_SERVE_SHA=81cb90fdb4d40d8edf2a3097fd270d5e902eebbdfaec452b88d807ac46ad0741
+REPO_SERVE_SHA=56aaa82a710d9e14b39f102feee3e0893e1420542a0acdc9ca9519b5fa402d57
 SHIPPED_PARTITION=13,12,12,11
 EXP_RETENTION=0
 LAYER_TOTAL=48

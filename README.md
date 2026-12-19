@@ -442,15 +442,10 @@ reading any two rows as a comparison.
 
 ### Why these layer splits
 
-The pool caps at min_r (rank KV bytes / rank layer count). The model has one
-PLE layer, at decoder index 1, so rank 0 needs at least two layers, and a
-layer costs rank 0 0.80 GiB of KV against 2.04 GiB on a mid rank. The 4-card
-lane runs `13,12,12,11`, worth +2.13% pool at 1M against an equal
-`12,12,12,12`. The same margin repeats at 524k and 262k ([archive](archive/README.md)). The extra layer costs
-rank 0 2.53 GiB of weights while rank 3, which also carries the MTP drafter,
-gets the room back. Rank 0 is now the binding stage, so a second shifted
-layer has nowhere useful to go. Prefill, single-stream decode and four-stream
-decode did not move outside their boot-to-boot spread.
+The pool caps at min_r (rank KV bytes / rank layer count). Do not flatten the
+`13,12,12,11` split: on tree 286b4172a7 `12,12,12,12` reads (4,791,044 - 5,373,134)
+/ 5,373,134 = -10.83 % of pool (`benchmark/experiments/0042-pp-partition.md`). The
+binder is the last stage (PP3), by inference, as per-stage memory is DEBUG-only.
 
 Two boot warnings are normal and cost you nothing. The 7
 `expandable_segments: memory mapping failed` messages fall inside CUDA graph
