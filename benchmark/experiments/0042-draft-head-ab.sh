@@ -2581,8 +2581,9 @@ if pa and pb:
                % (pb, pa, pa, 100.0 * (pb - pa) / pa))
     res.append("  head bytes 248320x2560x2 - 49508x2560x2 = 1271398400-253480960 ="
                " 1017917440 B = 0.948 GiB extra on the stage that holds the drafter")
-    res.append("  October's paired read left the pool line unchanged because stage 0")
-    res.append("  binds the pool, so a flat line here is the expected shape")
+    res.append("  the pool moves with the drafter bytes: the pair moved it 50,746")
+    res.append("  tokens, pricing KV space at 253,480,960 / 50,746 = 4,995 B per token.")
+    res.append("  The binder reads as the last stage, not rank 0 (inference).")
 for lbl, rs in (("A cold", a_cold), ("B cold", b_cold), ("A n7", a_n7), ("B n7", b_n7)):
     for name, r in rs:
         bg = (r.get("bg_drafts_pre") or 0) + (r.get("bg_drafts_post") or 0)

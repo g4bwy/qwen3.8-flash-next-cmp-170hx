@@ -852,7 +852,7 @@ the binder (`benchmark/experiments/0042-pp-partition.md`), and E3's own pair mov
 If the pool does move, the size of it: 1,017,917,440 B / 4,260 B per token = 238,948 tokens,
 which is 238,948 / 5,373,134 = 4.45 percent. The 4,260 B per token figure is inferred from
 one rank's `Available KV cache memory` display value, so treat the product as an order of
-magnitude.
+magnitude (203,787 tokens at the calibrated 4,995 B per token).
 
 Exposure, and how the trap bounds it. From the mv to the return boot the lane runs arm B.
 Inside a clean run that window is about 30 minutes: 8 for the boot, 5 plus 9 plus 3 for the
