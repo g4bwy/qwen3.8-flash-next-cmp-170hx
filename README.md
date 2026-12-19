@@ -198,9 +198,24 @@ Startup checks for the YaRN lane:
 ### Draft vocabulary head (patch 2)
 
 Patch 2 makes the MTP drafter score a 49,508-row head instead of the 248k-row
-lm_head per draft step. The ~9% single-stream saving was measured on the earlier
-40,000-row head, so it needs a re-measure on this build. The patch keeps the
-full head in memory as well, and mixed prefill+decode windows (a stream
+lm_head per draft step. On tree 286b4172a7 the truncation buys about 6 percent of
+decode step time, measured by a crossed A/B in which the arms alternate over four
+boots, two per arm, at two salts (results.md, draft-head A/B 0042). The full head is
+slower per decode cycle by (3.032 + 7.416 + 8.256 + 6.889) / 4 = 6.398 percent, with
+half-width 2 x (2.178 / 1.128) = 3.862, an interval of 2.537 to 10.260 percent, so the
+gain reaches 10.3 percent at its top end. The single-boot pair that read
+(8.97 + 14.72) / 2 = 11.84 percent was too high because arm and boot were aliased: its
+arm A constant, 40.380 ms from boot 14347, sits (43.555 - 40.380) / 43.555 = 7.29
+percent below this run's own two arm A boots at that salt. Byte weight gives a floor
+of 4,071,669,760 / 1,330e9 = 3.061 ms per step, 3.061 / 42.744 = 7.16 percent of the
+arm A cycle mean, against a measured mean gap of (1.324 + 3.077 + 3.586 + 2.919) / 4 =
+2.727 ms, so the extra head traffic does not cost its full byte weight and a byte-model
+estimate of a draft-step saving is an upper bound on this box. Cycle ms on this base is
+derived from the median rate, so the cadence column and the throughput column are one
+measurement. Acceptance costs 0.65 percent, (4.982 - 4.950) / 4.950, from the
+accept-window cell, the only cell that measures acceptance. The head also costs 50,746
+pool tokens, which prices KV at 253,480,960 / 50,746 = 4,995 bytes per KV token. The
+patch keeps the full head in memory as well, and mixed prefill+decode windows (a stream
 joining or growing while others decode) draft with it, because that is where
 the small head loses acceptance: greedy short-tail 4-stream cells read 3.7-4.3
 at depth 4 with the fixed gate, versus 2.9 with the small head everywhere.
@@ -320,6 +335,13 @@ The two rows differ in cache dtype as well as checkpoint, the official row is th
 fp8-KV boot and the lane row predates that default, the same lane on fp8 KV pools
 5,176,119 (2026-10-24). The fatter chunk budget trims about 5% of the pool
 through scheduler reservation, not KV bytes.
+
+Capacity arithmetic prices KV space at 4,995 bytes per token, measured by the
+draft-head A/B (0042), where removing a 253,480,960-byte draft head returned
+50,746 pool tokens. The 4,260 bytes per token used in the 0042 followups plan
+came from one rank's `Available KV cache memory` display under an assumed rank
+identity and over-predicts a token gain by 14.72 percent, so its 238,948-token
+reading of the full-head difference is 203,787 tokens.
 
 Per-rank weight and KV columns, and the retired 3-card / 262k / 524k rows:
 [archive/README.md](archive/README.md). The YaRN cos/sin cache
@@ -460,7 +482,7 @@ about one position in 130 moves because of the quantization. Full tables:
 | # | does |
 |---|---|
 | 1 | Regression guards for the PP+PLE+MTP contracts #60234 merged without tests: the drafter drafts on the last rank, PP is accepted with and without PLE, the wire carries hidden states only (input ids ride the stage-local #61016 flow), and non-first ranks feed runner input ids to the decoder layers. Tests only |
-| 2 | vocab-truncated MTP draft head: the drafter scores a 49,508-row head instead of the full 248k-row lm_head per draft step, +8.7% single-stream, an edge measured on the earlier 40,000-row head and due a re-measure. Verification and output quality untouched. Dual-head: eager mixed prefill windows draft with the full head, graphed uniform decode rounds keep the small one. Upstream #72846, carried by this base, already drops the drafter's own lm_head module and filters `lm_head.` and `model.embed_tokens.` at load, so that memory return is base behavior and our skip filter is belt-and-braces. Needs artifacts, build commands in checkpoint/README |
+| 2 | vocab-truncated MTP draft head: the drafter scores a 49,508-row head instead of the full 248k-row lm_head per draft step. On tree 286b4172a7 the truncation buys about 6 percent of decode step time: a crossed A/B, arms alternating over four boots, two per arm, at two salts, reads the full head slower per decode cycle by (3.032 + 7.416 + 8.256 + 6.889) / 4 = 6.398 percent, half-width 2 x (2.178 / 1.128) = 3.862, interval 2.537 to 10.260 percent, so up to 10.3 percent. The earlier single-boot pair at (8.97 + 14.72) / 2 = 11.84 percent over-read it because arm and boot were aliased; its arm A constant 40.380 ms came from one boot and reads (43.555 - 40.380) / 43.555 = 7.29 percent below this run's two arm A boots at the same salt. The head traffic the truncation skips floors the saving at 1,017,917,440 x 4 / 1,330e9 = 3.061 ms per step, 3.061 / 42.744 = 7.16 percent of an arm A cycle, against a measured mean gap of 2.727 ms, so a byte-model estimate is an upper bound on this box. The head costs 0.65 percent acceptance, (4.982 - 4.950) / 4.950, and 50,746 pool tokens, which prices KV at 253,480,960 / 50,746 = 4,995 bytes per KV token. Verification and output quality untouched. Dual-head: eager mixed prefill windows draft with the full head, graphed uniform decode rounds keep the small one. Upstream #72846, carried by this base, already drops the drafter's own lm_head module and filters `lm_head.` and `model.embed_tokens.` at load, so that memory return is base behavior and our skip filter is belt-and-braces. Needs artifacts, build commands in checkpoint/README |
 | 3 | drop each consumed checkpoint shard from the Linux page cache (`VLLM_SAFETENSORS_DROP_CACHE=1`, set by the serve scripts), so the 173 GiB read-once load does not evict reusable cache at every boot; under PLE file serving (`disk_offload`, upstream since #59958) the drop is range-aware and spares table bytes |
 | 4 | Qwen4Exp PLE embedding honors fp8 n-gram tables inside compressed-tensors checkpoints: resolve the scheme (none -> unquantized, float8 -> fp8, else raise) instead of falling through to the Fp8Config-only gate |
 | 5 | opt-in int8 pipeline handoff (`VLLM_QWEN4EXP_PP_INT8_HOP=1`): the materialized 4-stream hyper-connection state (`hidden x hc_count` bf16, 42 MB per 2048-token chunk) crosses stages as per-token per-stream int8 plus fp32 scales, halving wire bytes on a link that is the prefill wall. Cold 1M TTFT 91.8 -> 79.9 s, 100/4 wall 386 -> 346 s, needles and acceptance clean; flag-off is byte-identical; a half-enabled pipeline raises instead of casting |

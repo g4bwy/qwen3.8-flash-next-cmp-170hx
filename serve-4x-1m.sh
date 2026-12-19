@@ -51,7 +51,7 @@ export CUDA_VISIBLE_DEVICES=0,2,3,1
 # rank 0 2.53 GiB of weights while rank 3, which also carries the MTP
 # drafter, gives the same back and gains the room. Rank 0 is now the
 # binding stage, so a second shifted layer has nowhere useful to go.
-export VLLM_PP_LAYER_PARTITION=13,12,12,11
+export VLLM_PP_LAYER_PARTITION="${VLLM_PP_LAYER_PARTITION:-13,12,12,11}"
 # P2P works on these cards (CUMEM, driver-granted) and wins 2-8% per hop
 # between two idle GPUs - but on the real PP=4 boot it measured SLOWER:
 # cold 1M TTFT 94.7/94.9 s vs 91.2-92.1 s with staging (2026-10-16).

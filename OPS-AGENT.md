@@ -181,7 +181,16 @@ per cycle: the certified controls on the previous tree read 42.3-46.8 ms at
 39.51 ms at 34.0 and 34.1 tokens per cycle, about 7-9 % faster cadence once cycle
 ms is normalized to tokens per cycle. The raw division against the median 44.0
 gives 8.2 and 10.2 %, and roughly 1 to 2 points of that is mechanical because both
-draws sit at or below the band floor. Pool 5,373,134 at 5.37x. PP transport
+draws sit at or below the band floor. Judge those cadence numbers with the boot term on
+the table: the crossed run of 2026-12-19 measures it at (0.545 + 2.129 + 4.401 + 1.637) / 4
+= 8.712 / 4 = 2.178 % for one arm on its own two boots at this shape, and the same run's
+two arm A boots, (43.674 + 43.437) / 2 = 87.111 / 2 = 43.555 ms, sit (43.555 - 40.380) /
+43.555 = 3.175 / 43.555 = 7.29 % above the 40.38 ms drawn on the single reference
+boot 14347 at the same salt on the same tree, HEAD, wheel and serve sha, so that reference
+boot ran fast. A single-boot
+cadence comparison on this lane is therefore suspect, and a cross-boot one needs the arms
+alternating over boots so the boot term is measured rather than assumed. Pool 5,373,134 at
+5.37x. PP transport
 logs `PP transport: NCCL` (copy engines decline: GPUs not all directly
 connected). Draft vocabulary 49,508 rows. GDN prefill runs on FlashInfer at
 head_k_dim 128. Per-position survival 0.865, 0.766, 0.628, 0.550, cumulative since
