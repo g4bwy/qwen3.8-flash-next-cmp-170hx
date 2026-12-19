@@ -393,6 +393,8 @@ upstream default is reachable on this hardware at all, which nobody has proved.
 
 ## E2, do 13,12,12,11 and 0.9453 still deserve to be the values. Funded, 2 reboots
 
+SUPERSEDED 2026-12-19 by the E2 run. Candidate `12,12,12,12` read pool 4,791,044 against control 5,373,134, (4,791,044 - 5,373,134) / 5,373,134 = -10.83 percent, both bars NO, so `13,12,12,11` and `0.9453` stand and the last stage PP3 binds, not PP0. Record: `experiments/0042-pp-partition.md`. The hypothesis and the rank-0 binder guess below stay as written pre-run.
+
 Hypothesis. One stage binds the pool while another keeps 8 GiB of its budget unused,
 so a partition that moves resident weight bytes from the binding stage to a stage with
 slack raises the pool. Candidate: `12,12,12,12`, which moves layer 12 from PP0 to PP3
